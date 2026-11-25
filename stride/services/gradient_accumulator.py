@@ -303,6 +303,7 @@ if __name__ == '__main__':
         level=logging.DEBUG,
         format='[%(name)s %(asctime)s] %(message)s',
         datefmt='%H:%M:%S',
+        force=True,  # importing stride has already set up logging
     )
     # boto3/urllib3 at debug log every request and header
     for name in ('botocore', 'boto3', 's3transfer', 'urllib3'):
