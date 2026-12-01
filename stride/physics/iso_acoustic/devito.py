@@ -1087,7 +1087,7 @@ class IsoAcousticDevito(ProblemTypeBase):
             variable_prec *= (1 / vp.data)**2
         else:
             variable_grad *= -2 / vp.data**3
-            variable_prec *= (2 / vp.data)**3**2
+            variable_prec *= (2 / vp.data**3)**2
 
         deallocate = kwargs.pop('deallocate', False)
         if deallocate:
