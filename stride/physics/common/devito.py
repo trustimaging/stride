@@ -543,10 +543,13 @@ class GridDevito(Gridded):
                                      deriv_order=1, fd_order=1):
         offset = offset or (0, 0)
 
-        time_under, buffer_size = self._time_undersampled('time_under_d', factor, time_bounds, offset)
-
         deriv = devito.Derivative(fun, (fun.dimensions[0], deriv_order), fd_order=fd_order)
-        deriv = deriv.xreplace({fun.dimensions[0]: time_under})
+
+        # Without an offset, keep the function's own undersampled time dimension. A new dimension
+        # leaves the old one's factor in the code that streams the function, with no value for it
+        if offset != (0, 0) or not fun.dimensions[0].is_Conditional:
+            time_under, buffer_size = self._time_undersampled('time_under_d', factor, time_bounds, offset)
+            deriv = deriv.xreplace({fun.dimensions[0]: time_under})
 
         return deriv
 
