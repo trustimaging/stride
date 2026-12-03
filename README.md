@@ -186,8 +186,7 @@ mrun --mps --reuse-head -n $SLURM_NNODES -nw 16 -nth 4 python inverse.py
 ```
 
 Use the number of physical cores per node divided by the number of workers for ``-nth``.
-On 9 GH200 nodes, these settings cut a 1024-shot FWI iteration from 222 s (2 workers per GPU, no MPS, idle head node) to 157 s.
-``--mps`` starts one MPS daemon per node, in a ``/tmp`` directory unique to the job, and stops it when the node exits.
+``--mps`` starts one MPS daemon per node, in a temporary directory unique to the job, and stops it when the node exits.
 
 ## Citing Stride
 

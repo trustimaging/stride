@@ -1,6 +1,8 @@
 
 import os
 import shutil
+import tempfile
+import warnings
 import subprocess
 
 from .at_exit import at_exit
@@ -17,7 +19,8 @@ def start_mps():
     run at the same time, which matters when there are several workers per GPU.
 
     Child processes (the workers) inherit ``CUDA_MPS_PIPE_DIRECTORY`` and
-    ``CUDA_MPS_LOG_DIRECTORY``. If they are not set, a per-job directory in ``/tmp`` is used,
+    ``CUDA_MPS_LOG_DIRECTORY``. If they are not set, a per-job directory in the temporary
+    directory (``TMPDIR``, or ``/tmp``) is used,
     so that jobs that share a node do not share a daemon. The daemon is stopped when this
     process exits, but only if this process started it.
 
@@ -28,12 +31,15 @@ def start_mps():
 
     """
     if shutil.which('nvidia-cuda-mps-control') is None:
-        print('MPS requested, but nvidia-cuda-mps-control was not found', flush=True)
+        warnings.warn('MPS requested, but nvidia-cuda-mps-control was not found')
         return False
 
     job_id = os.environ.get('SLURM_JOB_ID') or str(os.getpid())
-    pipe_dir = os.environ.setdefault('CUDA_MPS_PIPE_DIRECTORY', '/tmp/mosaic-mps-pipe-%s' % job_id)
-    log_dir = os.environ.setdefault('CUDA_MPS_LOG_DIRECTORY', '/tmp/mosaic-mps-log-%s' % job_id)
+    tmp_dir = tempfile.gettempdir()  # honours TMPDIR
+    pipe_dir = os.environ.setdefault('CUDA_MPS_PIPE_DIRECTORY',
+                                     os.path.join(tmp_dir, 'mosaic-mps-pipe-%s' % job_id))
+    log_dir = os.environ.setdefault('CUDA_MPS_LOG_DIRECTORY',
+                                    os.path.join(tmp_dir, 'mosaic-mps-log-%s' % job_id))
 
     if os.path.exists(os.path.join(pipe_dir, 'control')):
         return True
@@ -43,7 +49,7 @@ def start_mps():
 
     result = subprocess.run(['nvidia-cuda-mps-control', '-d'], capture_output=True, text=True)
     if result.returncode != 0:
-        print('Could not start MPS: %s' % (result.stderr.strip() or result.stdout.strip()), flush=True)
+        warnings.warn('Could not start MPS: %s' % (result.stderr.strip() or result.stdout.strip()))
         return False
 
     def stop_mps():
