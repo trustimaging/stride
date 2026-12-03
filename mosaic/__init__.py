@@ -28,7 +28,7 @@ def init(runtime_type='head', runtime_indices=(),
          parent_id=None, parent_address=None, parent_port=None,
          monitor_address=None, monitor_port=None, pubsub_port=None,
          num_workers=1, num_threads=None,
-         mode='local', reuse_head=False, monitor_strategy='round-robin',
+         mode='local', reuse_head=False, mps=False, monitor_strategy='round-robin',
          log_level='perf', profile=False, node_list=None,
          timeout=None,
          asyncio_loop=None, dump_init=False, wait=False,
@@ -75,6 +75,8 @@ def init(runtime_type='head', runtime_indices=(),
         ``MOSAIC_PUBSUB_PORT`` environment variables.
     reuse_head : bool, optional
         Whether to set up workers in the head node, defaults to False.
+    mps : bool, optional
+        Whether to start an NVIDIA MPS daemon on every cluster node, defaults to False.
     monitor_strategy : str, optional
         Strategy used by the monitor to allocate tessera, defaults to round robin.
     log_level : str, optional
@@ -114,6 +116,7 @@ def init(runtime_type='head', runtime_indices=(),
         'runtime_uid': runtime_uid,
         'mode': mode,
         'reuse_head': reuse_head,
+        'mps': mps,
         'monitor_strategy': monitor_strategy,
         'num_workers': num_workers,
         'num_threads': num_threads,

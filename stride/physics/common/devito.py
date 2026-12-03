@@ -1,6 +1,7 @@
 
 import os
 import gc
+from time import perf_counter
 import sympy
 import logging
 import functools
@@ -997,7 +998,9 @@ class OperatorDevito:
 
         default_config.update(devito_config)
 
-        context = {'log-level': 'DEBUG' if log_level in ['perf', 'debug'] else 'INFO'}
+        # Devito turns basic profiling into advanced profiling (a GPU sync after every
+        # section) when its log level is DEBUG or PERF, so only use DEBUG when debugging
+        context = {'log-level': 'DEBUG' if log_level == 'debug' else 'INFO'}
         compiler_config = {}
         for key, value in default_config.items():
             if key in devito.configuration and key != 'opt':
@@ -1071,7 +1074,9 @@ class OperatorDevito:
                 except KeyError:
                     pass
 
+            start = perf_counter()
             self.devito_operator.apply(**runtime_kwargs)
+            mosaic.logger().perf('Operator `%s` ran in %.2f s' % (self.name, perf_counter() - start))
 
 
 def config_devito(**kwargs):
@@ -1082,7 +1087,7 @@ def config_devito(**kwargs):
         'autotuning': ['aggressive', 'runtime'],
         'develop-mode': False,
         'mpi': False,
-        'log-level': 'DEBUG' if log_level in ['perf', 'debug'] else 'INFO',
+        'log-level': 'DEBUG' if log_level == 'debug' else 'INFO',
     }
 
     compiler = os.getenv('DEVITO_COMPILER', None)
