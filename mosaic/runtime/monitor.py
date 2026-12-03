@@ -183,6 +183,7 @@ class Monitor(Runtime):
         ssh_commands = os.environ.get('SSH_COMMANDS', None)
         ssh_commands = ssh_commands + ';' if ssh_commands else ''
         reuse_head = '--reuse-head' if self.reuse_head else '--free-head'
+        mps = '--mps' if kwargs.get('mps', False) else '--no-mps'
 
         in_slurm = os.environ.get('SLURM_NODELIST', None) is not None
 
@@ -196,7 +197,7 @@ class Monitor(Runtime):
                           f'--monitor-address {runtime_address} --monitor-port {runtime_port} '
                           f'--pubsub-port {pubsub_port} '
                           f'-n {num_nodes} -nw {num_workers} -nth {num_threads} '
-                          f'--cluster --{log_level} {reuse_head}')
+                          f'--cluster --{log_level} {reuse_head} {mps}')
 
             if in_slurm:
                 cpu_mask = _cpu_mask(1, 1, num_cpus)

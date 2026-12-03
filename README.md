@@ -173,6 +173,22 @@ export LD_LIBRARY_PATH=$HPCSDK_HOME/math_libs/lib64/:$LD_LIBRARY_PATH
 export LD_LIBRARY_PATH=$HPCSDK_CUPTI/lib64/:$LD_LIBRARY_PATH
 ```
 
+### Several workers per GPU
+
+On multi-GPU nodes, put several workers on each GPU, so that the GPU stays busy while other workers
+do CPU work, and start NVIDIA MPS with ``--mps``, so that the kernels of those workers run at the same time
+instead of taking turns. With ``--reuse-head``, the head node also runs workers instead of leaving its GPUs idle.
+
+For example, on nodes with 4 GPUs and 64 physical cores, inside a Slurm job (4 workers per GPU):
+
+```sh
+mrun --mps --reuse-head -n $SLURM_NNODES -nw 16 -nth 4 python inverse.py
+```
+
+Use the number of physical cores per node divided by the number of workers for ``-nth``.
+On 9 GH200 nodes, these settings cut a 1024-shot FWI iteration from 222 s (2 workers per GPU, no MPS, idle head node) to 157 s.
+``--mps`` starts one MPS daemon per node, in a ``/tmp`` directory unique to the job, and stops it when the node exits.
+
 ## Citing Stride
 
 If you use Stride in your research, please cite our [paper](https://doi.org/10.1016/j.cmpb.2022.106855):
