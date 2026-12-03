@@ -20,6 +20,144 @@ from ..problem_type import ProblemTypeBase
 __all__ = ['IsoAcousticDevito']
 
 
+
+
+# STRIDE_SINGLE_FREQUENCY_OUTPUT_V1
+def _ft_weights(dt, nt, frequency, start, stop):
+    import numpy as np
+    if not (dt > 0 and 0 < frequency < 0.5 / dt and 0 <= start < stop):
+        raise ValueError("Invalid Fourier frequency, time step, or recording window")
+    indices = np.array([start, stop]) / dt
+    if not np.allclose(indices, np.rint(indices), atol=1e-6, rtol=0):
+        raise ValueError("Fourier window endpoints must align with simulation time steps")
+    first, end = (int(round(v)) for v in indices)
+    if not (1 <= first < end <= nt - 1):
+        raise ValueError("Window must begin after step 0 and end by the last time sample")
+    cycles = (end - first) * dt * frequency
+    if not np.isclose(cycles, round(cycles), atol=1e-7, rtol=0):
+        raise ValueError("Use a whole number of cycles for peak-amplitude normalization")
+    weights = np.zeros((2, nt), dtype=np.float64)
+    phase = 2 * np.pi * frequency * np.arange(first, end) * dt
+    weights[0, first:end] = (2.0 / (end - first)) * np.cos(phase)
+    weights[1, first:end] = -(2.0 / (end - first)) * np.sin(phase)
+    return weights, first, end
+
+
+def _ft_functions(dv, grid, weights, prefix):
+    import numpy as np
+    # Two spatial accumulators and two tiny time-weight vectors; no saved history.
+    real = dv.Function(name=prefix + '_real', grid=grid, space_order=0, dtype=np.float64)
+    imag = dv.Function(name=prefix + '_imag', grid=grid, space_order=0, dtype=np.float64)
+    cosine = dv.Function(name=prefix + '_cos', dimensions=(grid.time_dim,),
+                         shape=(weights.shape[1],), space_order=0, dtype=np.float64)
+    sine = dv.Function(name=prefix + '_sin', dimensions=(grid.time_dim,),
+                       shape=(weights.shape[1],), space_order=0, dtype=np.float64)
+    real.data[:] = 0
+    imag.data[:] = 0
+    cosine.data[:] = weights[0]
+    sine.data[:] = weights[1]
+    return real, imag, cosine, sine
+
+
+def _ft_begin(self, kwargs):
+    # This patch intentionally supports one forward shot per fresh PDE instance.
+    if kwargs.get('fourier_frequency') is None:
+        return
+    if getattr(self, '_ft_used', False):
+        raise RuntimeError('Create a fresh PDE instance for each Fourier shot')
+    if getattr(self, '_cached_operator', False):
+        raise ValueError('Fourier output requires cached_operator=False')
+    if self.state_operator.devito_operator is not None:
+        raise ValueError('Fourier output requires a fresh, uncompiled PDE instance')
+    if kwargs.get('platform', 'cpu') not in (None, 'cpu'):
+        raise ValueError('This Fourier patch is CPU-only')
+    if kwargs.get('save_wavefield', False) or kwargs.get('dump_forward_wavefield', False):
+        raise ValueError('Disable save_wavefield and dump_forward_wavefield')
+    if kwargs.get('cache_forward', False) or kwargs.get('spill_wavefield', False):
+        raise ValueError('Disable disk caching and spilling for this forward-only run')
+    if tuple(kwargs.get('time_bounds', (0, self.time.num))) != (0, self.time.num):
+        raise ValueError('Remove time_bounds; Fourier output must simulate from the beginning')
+    if abs(float(self.time.start)) > 1e-15:
+        raise ValueError('This patch requires Time(start=0)')
+    if kwargs.get('devito_args', {}).get('time_M') is not None:
+        raise ValueError('Do not override time_M for Fourier output')
+    self._ft_used = True
+
+
+def _ft_build(self, pressure, kwargs, save_wavefield):
+    import numpy as np
+    from pathlib import Path
+    if kwargs.get('fourier_frequency') is None:
+        return []
+    if save_wavefield:
+        raise ValueError('Disable all needs_grad flags; Fourier patch is forward-only')
+    frequency = float(kwargs['fourier_frequency'])
+    start = float(kwargs.get('fourier_start', 180e-6))
+    stop = float(kwargs.get('fourier_stop', 200e-6))
+    weights, first, end = _ft_weights(float(self.time.step), int(self.time.num),
+                                     frequency, start, stop)
+    grid = self.dev_grid.devito_grid
+    if getattr(grid.distributor, 'nprocs', 1) != 1:
+        raise ValueError('Use one spatial MPI rank; OpenMP threads are supported')
+    out = Path(kwargs.get('fourier_output', 'fourier_output')).expanduser().resolve()
+    out.mkdir(parents=True, exist_ok=True)
+    if any((out / n).exists() for n in ('pressure_phasor.npy', 'fourier_metadata.json')):
+        raise FileExistsError(f'Fourier outputs already exist in {out}; choose a new folder')
+    import shutil
+    needed = int(np.prod(self.space.shape)) * 8
+    if shutil.disk_usage(out).free < needed + 1024**3:
+        raise RuntimeError('Insufficient free disk space for Fourier output plus 1 GiB margin')
+    real, imag, cosine, sine = _ft_functions(devito, grid, weights, 'ft_pressure')
+    self._ft_state = dict(real=real, imag=imag, cosine=cosine, sine=sine,
+                         frequency=frequency, first=first, end=end, output=str(out))
+    print(f'Fourier: {frequency:g} Hz, steps [{first}, {end}), '
+          f'complex64 output approximately {needed / 1e6:.1f} MB', flush=True)
+    # No shifted time dimensions: weights are zero outside the chosen window.
+    return [devito.Inc(real, pressure * cosine), devito.Inc(imag, pressure * sine)]
+
+
+def _ft_export(self, problem):
+    import json
+    import numpy as np
+    from pathlib import Path
+    state = getattr(self, '_ft_state', None)
+    if state is None:
+        return
+    shape = tuple(int(n) for n in self.space.shape)
+    extra = tuple(int(n) for n in self.space.extra)
+    real, imag = state['real'].data, state['imag'].data
+    expected = tuple(n + 2 * pad for n, pad in zip(shape, extra))
+    if tuple(real.shape) != expected:
+        raise ValueError(f'Unexpected padded shape {real.shape}; expected {expected}')
+    inner = tuple(slice(pad, pad+n) for pad, n in zip(extra, shape))
+    real, imag = real[inner], imag[inner]
+    folder = Path(state['output'])
+    target = folder / 'pressure_phasor.npy'
+    if target.exists():
+        raise FileExistsError(target)
+    field = np.lib.format.open_memmap(target, mode='w+', dtype=np.complex64, shape=shape)
+    for ix in range(shape[0]):
+        field[ix] = real[ix] + 1j * imag[ix]
+    field.flush()
+    del field
+    metadata = {
+        'frequency_hz': state['frequency'], 'shape': shape,
+        'axis_order': 'xyz' if len(shape) == 3 else 'xy',
+        'spacing_m': [float(h) for h in self.space.spacing],
+        'solver_first_sample_m': [0.0] * len(shape),
+        'first_timestep': state['first'], 'stop_timestep_exclusive': state['end'],
+        'dt_s': float(self.time.step), 'sample_count': state['end'] - state['first'],
+        'normalization': '2/N sum p(t) exp(-i 2 pi f t); peak-pressure phasor',
+        'phase_reference': 'simulation time zero; cosine convention',
+        'units': 'Pa if the simulated pressure is calibrated in Pa',
+        'dtype': 'complex64', 'padding_removed': True,
+        'shot_id': int(problem.shot.id),
+        'note': 'CAD-to-solver coordinate transform must be supplied separately',
+    }
+    (folder / 'fourier_metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')
+    print(f'Fourier output complete: {target}', flush=True)
+
+
 @mosaic.tessera
 class IsoAcousticDevito(ProblemTypeBase):
     """
@@ -296,6 +434,7 @@ class IsoAcousticDevito(ProblemTypeBase):
         -------
 
         """
+        _ft_begin(self, kwargs)
         problem = kwargs.get('problem')
         shot = problem.shot
 
@@ -437,6 +576,7 @@ class IsoAcousticDevito(ProblemTypeBase):
                 update_saved = []
                 devicecreate = (self.dev_grid.vars.p,)
 
+            stencil += _ft_build(self, p, kwargs, save_wavefield)
             # Compile the operator
             kwargs['devito_config'] = kwargs.get('devito_config', {}).copy()
             kwargs['devito_config']['devicecreate'] = devicecreate
@@ -605,6 +745,7 @@ class IsoAcousticDevito(ProblemTypeBase):
 
         """
         problem = kwargs.pop('problem')
+        _ft_export(self, problem)
         shot = problem.shot
 
         dump_forward_wavefield = kwargs.pop('dump_forward_wavefield', False)
