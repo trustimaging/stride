@@ -5,6 +5,7 @@ import shutil
 import tempfile
 import numpy as np
 import scipy.signal
+from sympy import And
 
 import mosaic
 from mosaic.utils import at_exit
@@ -43,19 +44,50 @@ def _ft_weights(dt, nt, frequency, start, stop):
     return weights, first, end
 
 
-def _ft_functions(dv, grid, weights, prefix):
+def _ft_functions(dv, grid, weights, prefix, dtype=None):
     import numpy as np
-    # Two spatial accumulators and two tiny time-weight vectors; no saved history.
-    real = dv.Function(name=prefix + '_real', grid=grid, space_order=0, dtype=np.float64)
-    imag = dv.Function(name=prefix + '_imag', grid=grid, space_order=0, dtype=np.float64)
-    cosine = dv.Function(name=prefix + '_cos', dimensions=(grid.time_dim,),
-                         shape=(weights.shape[1],), space_order=0, dtype=np.float64)
-    sine = dv.Function(name=prefix + '_sin', dimensions=(grid.time_dim,),
-                       shape=(weights.shape[1],), space_order=0, dtype=np.float64)
+
+    if dtype is None:
+        dtype = np.float32
+
+    dtype = np.dtype(dtype).type
+
+    real = dv.Function(
+        name=prefix + '_real',
+        grid=grid,
+        space_order=0,
+        dtype=dtype,
+    )
+
+    imag = dv.Function(
+        name=prefix + '_imag',
+        grid=grid,
+        space_order=0,
+        dtype=dtype,
+    )
+
+    cosine = dv.Function(
+        name=prefix + '_cos',
+        dimensions=(grid.time_dim,),
+        shape=(weights.shape[1],),
+        space_order=0,
+        dtype=dtype,
+    )
+
+    sine = dv.Function(
+        name=prefix + '_sin',
+        dimensions=(grid.time_dim,),
+        shape=(weights.shape[1],),
+        space_order=0,
+        dtype=dtype,
+    )
+
     real.data[:] = 0
     imag.data[:] = 0
-    cosine.data[:] = weights[0]
-    sine.data[:] = weights[1]
+
+    cosine.data[:] = weights[0].astype(dtype)
+    sine.data[:] = weights[1].astype(dtype)
+
     return real, imag, cosine, sine
 
 
@@ -69,8 +101,14 @@ def _ft_begin(self, kwargs):
         raise ValueError('Fourier output requires cached_operator=False')
     if self.state_operator.devito_operator is not None:
         raise ValueError('Fourier output requires a fresh, uncompiled PDE instance')
-    if kwargs.get('platform', 'cpu') not in (None, 'cpu'):
-        raise ValueError('This Fourier patch is CPU-only')
+    
+    platform = kwargs.get('platform', 'cpu')
+    if platform not in (None, 'cpu', 'nvidia-cuda', 'nvidia-acc'):
+        raise ValueError(f'Unsupported Fourier platform: {platform}')
+
+    if platform == 'nvidia-cuda' and not devito.pro_available:
+        raise RuntimeError('Native CUDA requires DevitoPRO')
+    
     if kwargs.get('save_wavefield', False) or kwargs.get('dump_forward_wavefield', False):
         raise ValueError('Disable save_wavefield and dump_forward_wavefield')
     if kwargs.get('cache_forward', False) or kwargs.get('spill_wavefield', False):
@@ -86,34 +124,130 @@ def _ft_begin(self, kwargs):
 
 def _ft_build(self, pressure, kwargs, save_wavefield):
     import numpy as np
+    import shutil
     from pathlib import Path
+
     if kwargs.get('fourier_frequency') is None:
         return []
+
     if save_wavefield:
-        raise ValueError('Disable all needs_grad flags; Fourier patch is forward-only')
+        raise ValueError(
+            'Disable all needs_grad flags; Fourier patch is forward-only'
+        )
+
     frequency = float(kwargs['fourier_frequency'])
     start = float(kwargs.get('fourier_start', 180e-6))
     stop = float(kwargs.get('fourier_stop', 200e-6))
-    weights, first, end = _ft_weights(float(self.time.step), int(self.time.num),
-                                     frequency, start, stop)
+
+    weights, first, end = _ft_weights(
+        float(self.time.step),
+        int(self.time.num),
+        frequency,
+        start,
+        stop,
+    )
+
     grid = self.dev_grid.devito_grid
+
     if getattr(grid.distributor, 'nprocs', 1) != 1:
-        raise ValueError('Use one spatial MPI rank; OpenMP threads are supported')
-    out = Path(kwargs.get('fourier_output', 'fourier_output')).expanduser().resolve()
+        raise ValueError(
+            'Fourier output currently requires one spatial MPI rank'
+        )
+
+    out = Path(
+        kwargs.get('fourier_output', 'fourier_output')
+    ).expanduser().resolve()
+
     out.mkdir(parents=True, exist_ok=True)
-    if any((out / n).exists() for n in ('pressure_phasor.npy', 'fourier_metadata.json')):
-        raise FileExistsError(f'Fourier outputs already exist in {out}; choose a new folder')
-    import shutil
+
+    if any(
+        (out / n).exists()
+        for n in ('pressure_phasor.npy', 'fourier_metadata.json')
+    ):
+        raise FileExistsError(
+            f'Fourier outputs already exist in {out}'
+        )
+
     needed = int(np.prod(self.space.shape)) * 8
+
     if shutil.disk_usage(out).free < needed + 1024**3:
-        raise RuntimeError('Insufficient free disk space for Fourier output plus 1 GiB margin')
-    real, imag, cosine, sine = _ft_functions(devito, grid, weights, 'ft_pressure')
-    self._ft_state = dict(real=real, imag=imag, cosine=cosine, sine=sine,
-                         frequency=frequency, first=first, end=end, output=str(out))
-    print(f'Fourier: {frequency:g} Hz, steps [{first}, {end}), '
-          f'complex64 output approximately {needed / 1e6:.1f} MB', flush=True)
-    # No shifted time dimensions: weights are zero outside the chosen window.
-    return [devito.Inc(real, pressure * cosine), devito.Inc(imag, pressure * sine)]
+        raise RuntimeError(
+            'Insufficient free disk space for Fourier output'
+        )
+
+    platform = kwargs.get('platform', 'cpu')
+
+    default_dtype = (
+        np.float32
+        if platform in ('nvidia-cuda', 'nvidia-acc')
+        else np.float64
+    )
+
+    dtype = np.dtype(
+        kwargs.get('fourier_dtype', default_dtype)
+    )
+
+    if dtype not in (np.dtype('float32'), np.dtype('float64')):
+        raise ValueError('fourier_dtype must be float32 or float64')
+
+    real, imag, cosine, sine = _ft_functions(
+        devito,
+        grid,
+        weights,
+        'ft_pressure',
+        dtype=dtype,
+    )
+
+    t = grid.time_dim
+
+    ft_time = devito.ConditionalDimension(
+        name='ft_time',
+        parent=t,
+        condition=And(
+            t >= first,
+            t < end,
+        ),
+    )
+
+    self._ft_state = dict(
+        real=real,
+        imag=imag,
+        cosine=cosine,
+        sine=sine,
+        frequency=frequency,
+        first=first,
+        end=end,
+        output=str(out),
+        platform=platform,
+        dtype=dtype.name,
+    )
+
+    accumulator_bytes = (
+        2 * int(np.prod(grid.shape)) * dtype.itemsize
+    )
+
+    print(
+        f'Fourier: {frequency:g} Hz, '
+        f'steps [{first}, {end}), '
+        f'platform={platform}, '
+        f'dtype={dtype.name}, '
+        f'accumulators={accumulator_bytes / 1e9:.2f} GB, '
+        f'output={needed / 1e9:.2f} GB',
+        flush=True,
+    )
+
+    return [
+        devito.Inc(
+            real,
+            pressure * cosine,
+            implicit_dims=(ft_time,),
+        ),
+        devito.Inc(
+            imag,
+            pressure * sine,
+            implicit_dims=(ft_time,),
+        ),
+    ]
 
 
 def _ft_export(self, problem):
@@ -153,6 +287,8 @@ def _ft_export(self, problem):
         'dtype': 'complex64', 'padding_removed': True,
         'shot_id': int(problem.shot.id),
         'note': 'CAD-to-solver coordinate transform must be supplied separately',
+        'platform': state['platform'],
+        'accumulator_dtype': state['dtype'],
     }
     (folder / 'fourier_metadata.json').write_text(json.dumps(metadata, indent=2) + '\n')
     print(f'Fourier output complete: {target}', flush=True)
