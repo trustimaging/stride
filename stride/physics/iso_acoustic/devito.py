@@ -459,7 +459,7 @@ class IsoAcousticDevito(ProblemTypeBase):
             if self.attenuation_power == 2:
                 kwargs['devito_config']['opt'] = 'noop'
 
-            # only compile the variant that will be run, inversions never use the plain one
+            # only compile the variant this run needs, the other one is compiled when a run first needs it
             if save_wavefield is True:
                 self.state_operator_save.set_operator(stencil + src_term + rec_term + update_saved,
                                                       **kwargs)
