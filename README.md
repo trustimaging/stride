@@ -188,6 +188,10 @@ mrun --mps --reuse-head -n $SLURM_NNODES -nw 16 -nth 4 python inverse.py
 Use the number of physical cores per node divided by the number of workers for ``-nth``.
 ``--mps`` starts one MPS daemon per node, in a temporary directory unique to the job, and stops it when the node exits.
 
+With many workers, slow first imports can delay the first iteration. Set ``MOSAIC_PRELOAD`` to a comma-separated
+list of modules, and every worker and warehouse imports them in a background thread at start-up, for example
+``export MOSAIC_PRELOAD=sympy,devito,scipy.ndimage,scipy.signal,h5py``.
+
 ## Citing Stride
 
 If you use Stride in your research, please cite our [paper](https://doi.org/10.1016/j.cmpb.2022.106855):
