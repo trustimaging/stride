@@ -4,6 +4,8 @@ import json
 import time
 import pickle
 import logging
+import itertools
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 from dataclasses import dataclass, field
 
 from mosaic.runtime.artifact_warehouse import ArtifactWarehouse
@@ -55,12 +57,17 @@ class GradientAccumulator:
         Configured artifact warehouse instance used for all I/O.
     num_iters : int
         Total number of counters to process before exiting.
+    max_downloads : int, optional
+        Gradient files downloaded at once. Each in flight holds up to twice
+        its size in memory (the bytes, then the unpickled gradient); defaults
+        to 1 (one at a time).
 
     """
 
-    def __init__(self, artifact_warehouse, num_iters):
+    def __init__(self, artifact_warehouse, num_iters, max_downloads=1):
         self._artifact_warehouse = artifact_warehouse
         self._num_iters = num_iters
+        self._max_downloads = max(1, int(max_downloads))
         self._tasks_poll_interval = 1.0
         self._shots_poll_interval = 1.0
 
@@ -77,7 +84,8 @@ class GradientAccumulator:
         artifact_warehouse = ArtifactWarehouse.from_env()
         artifact_warehouse.ensure_bucket()
         num_iters = int(os.environ['STRIDE_NUM_ITERS'])
-        return cls(artifact_warehouse, num_iters)
+        max_downloads = int(os.environ.get('STRIDE_ACCUMULATOR_DOWNLOADS', 1))
+        return cls(artifact_warehouse, num_iters, max_downloads)
 
     def _poll_json(self, key):
         """Block until key exists, then return its parsed JSON content."""
@@ -86,6 +94,38 @@ class GradientAccumulator:
                 return json.loads(self._artifact_warehouse._download_bytes(key))
             except Exception:
                 time.sleep(self._tasks_poll_interval)
+
+    def _download(self, counter, key):
+        """Download and unpickle one gradient file; None if that fails."""
+        logger.debug(f'Counter {counter} - downloading {key}')
+        try:
+            return pickle.loads(self._artifact_warehouse._download_bytes(key))
+        except Exception as exc:
+            logger.warning(
+                f'Counter {counter} - download failed for {key} '
+                f'({type(exc).__name__}: {exc}) — skipping'
+            )
+            return None
+
+    def _download_many(self, counter, keys):
+        """
+        Yield ``(key, gradient or None)`` for each key, as downloads finish,
+        with at most ``max_downloads`` in flight. A gradient is held only
+        until it is yielded, so memory stays bounded by the window.
+
+        """
+        keys = iter(keys)
+        with ThreadPoolExecutor(self._max_downloads) as pool:
+            running = {pool.submit(self._download, counter, key): key
+                       for key in itertools.islice(keys, self._max_downloads)}
+            while running:
+                done, _ = wait(running, return_when=FIRST_COMPLETED)
+                for future in done:
+                    key = running.pop(future)
+                    following = next(keys, None)
+                    if following is not None:
+                        running[pool.submit(self._download, counter, following)] = following
+                    yield key, future.result()
 
     def _refresh_tasks(self, counter, tasks_key, prefix, state):
         """
@@ -185,17 +225,11 @@ class GradientAccumulator:
                 f'newly_available={len(newly_available)}'
             )
 
-            for key in sorted(newly_available, key=_shot_id_from_key):
-                logger.debug(f'Counter {counter} - downloading {key}')
-                try:
-                    obj = pickle.loads(
-                        self._artifact_warehouse._download_bytes(key)
-                    )
-                except Exception as exc:
-                    logger.warning(
-                        f'Counter {counter} - download failed for {key} '
-                        f'({type(exc).__name__}: {exc}) — skipping'
-                    )
+            # downloaded in parallel, summed here one at a time as each arrives
+            downloads = self._download_many(
+                counter, sorted(newly_available, key=_shot_id_from_key))
+            for key, obj in downloads:
+                if obj is None:
                     continue
                 if state.accumulated is None:
                     state.accumulated = obj
@@ -266,8 +300,12 @@ class GradientAccumulator:
 
 if __name__ == '__main__':
     logging.basicConfig(
-        level=logging.debug,
+        level=logging.DEBUG,
         format='[%(name)s %(asctime)s] %(message)s',
         datefmt='%H:%M:%S',
+        force=True,  # importing stride has already set up logging
     )
+    # boto3/urllib3 at debug log every request and header
+    for name in ('botocore', 'boto3', 's3transfer', 'urllib3'):
+        logging.getLogger(name).setLevel(logging.WARNING)
     GradientAccumulator.from_env().run()

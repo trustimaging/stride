@@ -213,7 +213,8 @@ class S3Backend(ArtifactBackend):
             endpoint_url=f'{scheme}://{config.endpoint}',
             aws_access_key_id=config.access_key,
             aws_secret_access_key=config.secret_key,
-            config=Config(signature_version='s3v4'),
+            # room for parallel downloads (the gradient accumulator); boto3's default is 10
+            config=Config(signature_version='s3v4', max_pool_connections=32),
         )
 
     def ensure_bucket(self, bucket):
