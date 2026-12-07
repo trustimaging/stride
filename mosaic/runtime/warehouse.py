@@ -3,6 +3,9 @@ import os
 import copy
 import shutil
 import asyncio
+import itertools
+
+import numpy as np
 
 from .runtime import Runtime
 from ..types import WarehouseObject
@@ -12,6 +15,21 @@ from ..profile import global_profiler
 
 
 __all__ = ['Warehouse']
+
+
+# Broadcast large arrays by slabs (scatter from the root warehouse, then all-gather between
+# node warehouses), so the root sends each array once instead of once per node.
+_SCATTER_BROADCAST = os.environ.get('MOSAIC_SCATTER_BROADCAST', '0') == '1'
+_SCATTER_MIN_BYTES = int(os.environ.get('MOSAIC_SCATTER_MIN_BYTES', 1024**2))
+
+
+def _scatter_keys(__dict__, num_slabs):
+    """Attributes worth splitting into slabs: large C-contiguous arrays with enough rows."""
+    return [key for key, value in __dict__.items()
+            if type(value) is np.ndarray
+            and value.ndim > 0 and value.shape[0] >= num_slabs
+            and value.nbytes >= _SCATTER_MIN_BYTES
+            and value.flags.c_contiguous]
 
 
 class Warehouse(Runtime):
@@ -36,6 +54,7 @@ class Warehouse(Runtime):
         self._warehouses = dict()
         self._spill_directory = None
         self._exec_locks = dict()
+        self._scatter_count = itertools.count()
 
     async def init(self, **kwargs):
         await super().init(**kwargs)
@@ -247,6 +266,9 @@ class Warehouse(Runtime):
 
                     await self._warehouses[node_id].drop_remote(uid=uid)
 
+        else:
+            obj_id = uid
+
         if obj_id in self._local_warehouse:
             del self._local_warehouse[obj_id]
 
@@ -292,9 +314,18 @@ class Warehouse(Runtime):
         if publish:
             tasks = []
 
-            for node in self._nodes.values():
-                proxy = self._ensure_warehouse_proxy(node)
-                tasks.append(proxy.push_remote(__dict__=__dict__, uid=uid, reply=True))
+            nodes = list(self._nodes.values())
+            scatter_keys = _scatter_keys(__dict__, len(nodes)) \
+                if _SCATTER_BROADCAST and len(nodes) > 1 else []
+
+            if scatter_keys:
+                proxies = [self._ensure_warehouse_proxy(node) for node in nodes]
+                tasks.append(self._scatter_push(proxies, __dict__, scatter_keys, uid))
+
+            else:
+                for node in nodes:
+                    proxy = self._ensure_warehouse_proxy(node)
+                    tasks.append(proxy.push_remote(__dict__=__dict__, uid=uid, reply=True))
 
             if len(self.indices):
                 if 'head' not in self._warehouses:
@@ -302,6 +333,68 @@ class Warehouse(Runtime):
                 tasks.append(self._warehouses['head'].push_remote(__dict__=__dict__, uid=uid, reply=True))
 
             await asyncio.gather(*tasks)
+
+    async def _scatter_push(self, proxies, __dict__, scatter_keys, uid):
+        """
+        Push ``__dict__`` to the node warehouses in ``proxies``, splitting the arrays in
+        ``scatter_keys`` into one slab per node along their first axis.
+
+        1. Scatter: node k receives slab k of every array (a temporary object).
+        2. All-gather: every node pulls the other slabs from the nodes that hold them,
+           joins them, and updates its copy of the object.
+        3. The temporary objects are dropped.
+
+        The root sends each array once, and each node receives about one copy of it,
+        whatever the number of nodes. The joined arrays are bit-identical to the originals.
+
+        """
+        num_slabs = len(proxies)
+        tag = 'scatter-%s-%d' % (self.uid, next(self._scatter_count))
+
+        slabs = [dict() for _ in range(num_slabs)]
+        for key in scatter_keys:
+            for index, slab in enumerate(np.array_split(__dict__[key], num_slabs, axis=0)):
+                slabs[index][key] = slab
+
+        rest = {key: value for key, value in __dict__.items() if key not in scatter_keys}
+        peers = [proxy.uid for proxy in proxies]
+
+        try:
+            await asyncio.gather(*[proxy.put_remote(obj=slab, uid=tag, reply=True)
+                                   for proxy, slab in zip(proxies, slabs)])
+
+            await asyncio.gather(*[proxy.gather_push_remote(__dict__=rest, uid=uid, tag=tag,
+                                                            keys=scatter_keys, peers=peers,
+                                                            index=index, reply=True)
+                                   for index, proxy in enumerate(proxies)])
+
+        finally:
+            await asyncio.gather(*[proxy.drop_remote(uid=tag, reply=True) for proxy in proxies],
+                                 return_exceptions=True)
+
+    async def gather_push_remote(self, sender_id, __dict__, uid, tag, keys, peers, index):
+        """
+        All-gather step of a scatter broadcast (see ``_scatter_push``): join the slabs held
+        by ``peers`` under ``tag`` into the arrays ``keys``, then push them into the object.
+
+        """
+        async def fetch(peer_index):
+            if peer_index == index:
+                return self._local_warehouse[tag]
+
+            peer = peers[peer_index]
+            if peer not in self._warehouses:
+                self._warehouses[peer] = self.proxy('warehouse', uid=peer)
+
+            return await self._warehouses[peer].get_remote(uid=tag, reply=True)
+
+        parts = await asyncio.gather(*[fetch(peer_index) for peer_index in range(len(peers))])
+
+        __dict__ = dict(__dict__)
+        for key in keys:
+            __dict__[key] = np.concatenate([part[key] for part in parts], axis=0)
+
+        await self.push_remote(sender_id, __dict__=__dict__, uid=uid)
 
     async def pull_remote(self, sender_id, uid, warehouse_id=None, node_id=None, attr=None):
         """
