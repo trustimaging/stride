@@ -55,6 +55,8 @@ class Warehouse(Runtime):
         self._spill_directory = None
         self._exec_locks = dict()
         self._scatter_count = itertools.count()
+        # objects that node warehouses keep a copy of, after a scatter broadcast
+        self._node_held = set()
 
     async def init(self, **kwargs):
         await super().init(**kwargs)
@@ -274,6 +276,12 @@ class Warehouse(Runtime):
 
         self._exec_locks.pop(obj_id, None)
 
+        if obj_id in self._node_held:
+            self._node_held.discard(obj_id)
+            await asyncio.gather(*[self._ensure_warehouse_proxy(node).drop_remote(uid=obj_id, reply=True)
+                                   for node in self._nodes.values()],
+                                 return_exceptions=True)
+
     async def push_remote(self, sender_id, __dict__,
                           uid=None, warehouse_id=None, node_id=None,
                           publish=False):
@@ -321,6 +329,7 @@ class Warehouse(Runtime):
             if scatter_keys:
                 proxies = [self._ensure_warehouse_proxy(node) for node in nodes]
                 tasks.append(self._scatter_push(proxies, __dict__, scatter_keys, uid))
+                self._node_held.add(obj_id)
 
             else:
                 for node in nodes:
@@ -334,6 +343,12 @@ class Warehouse(Runtime):
 
             await asyncio.gather(*tasks)
 
+        elif obj_id in self._node_held:
+            # the node warehouses keep a copy, so keep it up to date
+            await asyncio.gather(*[self._ensure_warehouse_proxy(node).push_remote(__dict__=__dict__,
+                                                                                  uid=uid, reply=True)
+                                   for node in self._nodes.values()])
+
     async def _scatter_push(self, proxies, __dict__, scatter_keys, uid):
         """
         Push ``__dict__`` to the node warehouses in ``proxies``, splitting the arrays in
@@ -346,6 +361,10 @@ class Warehouse(Runtime):
 
         The root sends each array once, and each node receives about one copy of it,
         whatever the number of nodes. The joined arrays are bit-identical to the originals.
+
+        Each node warehouse keeps its copy of the object, even if the object is not cached,
+        so that its workers read it from their own node instead of from the root. The root
+        then forwards later pushes and drops of the object to the nodes.
 
         """
         num_slabs = len(proxies)
@@ -393,6 +412,11 @@ class Warehouse(Runtime):
         __dict__ = dict(__dict__)
         for key in keys:
             __dict__[key] = np.concatenate([part[key] for part in parts], axis=0)
+
+        # keep a local copy, so this node's workers do not read the object from the root
+        obj_id = uid.uid if isinstance(uid, WarehouseObject) else uid
+        if obj_id not in self._local_warehouse:
+            self._local_warehouse[obj_id] = await self.get_remote(sender_id, uid=uid)
 
         await self.push_remote(sender_id, __dict__=__dict__, uid=uid)
 
