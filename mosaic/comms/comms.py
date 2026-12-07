@@ -2002,6 +2002,15 @@ class CommsManager:
         if self._state == 'disconnected':
             return
 
+        # A runtime can receive a message (and reply to it) before it has processed the
+        # sender's connection details, which arrive on a different socket. Wait for them
+        # for a while instead of failing at once and losing the reply.
+        if not kwargs.get('pubsub', False) and send_uid != self._runtime.uid:
+            for _ in range(300):
+                if send_uid in self._send_conn or self._state == 'disconnected':
+                    break
+                await asyncio.sleep(0.1)
+
         return await self._send_any(send_uid, *args, **kwargs, sync=False)
 
     async def cmd_async(self, *args, **kwargs):
