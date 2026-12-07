@@ -4,6 +4,7 @@ __version__ = '1.2'
 import os
 import asyncio
 import importlib
+import importlib.util
 import threading
 
 from .core import tessera
@@ -176,14 +177,36 @@ def init(runtime_type='head', runtime_indices=(),
     return result
 
 
+# Slow-to-import dependencies of stride, preloaded by default when stride is installed.
+# Not stride itself: importing it starts a prefork server and sets signal handlers,
+# which must happen in the main thread.
+_default_preload = ('sympy', 'devito', 'devitopro', 'scipy.ndimage', 'scipy.signal', 'h5py', 'numba')
+
+
 def _preload_modules():
     """
-    Import the comma-separated modules in MOSAIC_PRELOAD in a background thread, so that
-    their (often slow) first import overlaps with start-up instead of happening when
-    the first task or object that needs them arrives.
+    Import modules in a background thread, so that their (often slow) first import
+    overlaps with start-up instead of happening when the first task or object that
+    needs them arrives.
+
+    The modules are the comma-separated list in MOSAIC_PRELOAD. If MOSAIC_PRELOAD is not
+    set and stride is installed, the default is stride's slow-to-import dependencies,
+    skipping those that are not installed. MOSAIC_PRELOAD set to an empty string turns
+    preloading off.
 
     """
-    modules = [each.strip() for each in os.environ.get('MOSAIC_PRELOAD', '').split(',') if each.strip()]
+    preload_list = os.environ.get('MOSAIC_PRELOAD', None)
+
+    if preload_list is None:
+        if importlib.util.find_spec('stride') is None:
+            return
+        modules = [each for each in _default_preload
+                   if importlib.util.find_spec(each.split('.')[0]) is not None]
+        warn = False
+    else:
+        modules = [each.strip() for each in preload_list.split(',') if each.strip()]
+        warn = True
+
     if not modules:
         return
 
@@ -192,7 +215,8 @@ def _preload_modules():
             try:
                 importlib.import_module(module)
             except Exception as exc:
-                default_logger.warning('Could not preload %s: %s' % (module, exc))
+                if warn:
+                    default_logger.warning('Could not preload %s: %s' % (module, exc))
 
     threading.Thread(target=preload, name='mosaic-preload', daemon=True).start()
 
