@@ -177,10 +177,31 @@ def init(runtime_type='head', runtime_indices=(),
     return result
 
 
-# Slow-to-import dependencies of stride, preloaded by default when stride is installed.
-# Not stride itself: importing it starts a prefork server and sets signal handlers,
-# which must happen in the main thread.
-_default_preload = ('sympy', 'devito', 'devitopro', 'scipy.ndimage', 'scipy.signal', 'h5py', 'numba')
+def _registered_preload_modules():
+    """
+    Modules that installed packages register for preloading, as entry points in the
+    ``mosaic.preload`` group (the value of each entry point is a module name). The entry
+    points are read from the package metadata, so no package is imported here. Modules
+    that are not installed are skipped.
+
+    """
+    try:
+        from importlib.metadata import entry_points
+    except ImportError:
+        return []
+
+    try:
+        registered = entry_points(group='mosaic.preload')
+    except TypeError:  # Python < 3.10
+        registered = entry_points().get('mosaic.preload', [])
+
+    modules = []
+    for entry_point in registered:
+        module = entry_point.value.split(':')[0].strip()
+        if module not in modules and importlib.util.find_spec(module.split('.')[0]) is not None:
+            modules.append(module)
+
+    return modules
 
 
 def _preload_modules():
@@ -190,18 +211,14 @@ def _preload_modules():
     needs them arrives.
 
     The modules are the comma-separated list in MOSAIC_PRELOAD. If MOSAIC_PRELOAD is not
-    set and stride is installed, the default is stride's slow-to-import dependencies,
-    skipping those that are not installed. MOSAIC_PRELOAD set to an empty string turns
-    preloading off.
+    set, they are the modules that installed packages register in the ``mosaic.preload``
+    entry point group. MOSAIC_PRELOAD set to an empty string turns preloading off.
 
     """
     preload_list = os.environ.get('MOSAIC_PRELOAD', None)
 
     if preload_list is None:
-        if importlib.util.find_spec('stride') is None:
-            return
-        modules = [each for each in _default_preload
-                   if importlib.util.find_spec(each.split('.')[0]) is not None]
+        modules = _registered_preload_modules()
         warn = False
     else:
         modules = [each.strip() for each in preload_list.split(',') if each.strip()]
