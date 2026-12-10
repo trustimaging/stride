@@ -1,5 +1,6 @@
 import os
 import sys
+import time
 import uuid
 import asyncio
 import zmq
@@ -26,6 +27,9 @@ __all__ = ['CommsManager', 'get_hostname']
 
 
 _protocol_version = '0.1'
+
+# Seconds that a send waits for the outbound connection to the target to appear
+_connection_wait = 30
 
 
 def join_address(address, port, transport='tcp'):
@@ -2001,6 +2005,19 @@ class CommsManager:
         """
         if self._state == 'disconnected':
             return
+
+        # A runtime can receive a message (and reply to it) before it has processed the
+        # sender's connection details, which arrive on a different socket. Wait for them
+        # for a while instead of failing at once and losing the reply.
+        # The wait is bounded: the details may never arrive (a dropped pubsub message,
+        # a sender that died, an unknown uid), and an endless wait would hang silently.
+        if not kwargs.get('pubsub', False) and send_uid != self._runtime.uid:
+            deadline = time.time() + _connection_wait
+            while send_uid not in self._send_conn and self._state != 'disconnected':
+                if time.time() > deadline:
+                    raise KeyError('Endpoint %s is not connected after waiting %d s'
+                                   % (send_uid, _connection_wait))
+                await asyncio.sleep(0.1)
 
         return await self._send_any(send_uid, *args, **kwargs, sync=False)
 
