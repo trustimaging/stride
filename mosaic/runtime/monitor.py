@@ -83,6 +83,8 @@ class Monitor(Runtime):
         self._dirty_tessera = set()
         self._dirty_tasks = set()
 
+        self._stopping = False
+
         now = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
         self._profile_filename = '%s.profile.h5' % now
         self._init_filename = None
@@ -526,6 +528,8 @@ class Monitor(Runtime):
         -------
 
         """
+        self._stopping = True
+
         # Delete files
         if self._init_filename is not None:
             try:
@@ -574,6 +578,40 @@ class Monitor(Runtime):
                 ps_process.kill()
 
         await super().stop(sender_id)
+
+    async def runtime_lost(self, sender_id, uid, reason=None):
+        """
+        Handle a worker or warehouse that its node found had ended
+        unexpectedly. Its connections are closed and every runtime is told
+        that it is disconnected, so that tasks that wait on it fail instead
+        of waiting forever.
+
+        Parameters
+        ----------
+        sender_id : str
+            UID of the node that found the lost runtime.
+        uid : str
+            UID of the lost runtime.
+        reason : str, optional
+            How the process ended, for example ``'killed by SIGSEGV'``.
+
+        Returns
+        -------
+
+        """
+        if self._stopping or uid in self._disconnected_runtimes:
+            return
+
+        pending = [task_uid for task_uid in self._runtime_tasks.get(uid, [])
+                   if task_uid in self._monitored_tasks
+                   and self._monitored_tasks[task_uid].state not in ['done', 'failed', 'collected']]
+
+        self.logger.error('Lost runtime %s on %s (%s), %d pending task(s) will fail: %s'
+                          % (uid, sender_id, reason or 'unknown reason',
+                             len(pending), ', '.join(pending) or '-'))
+
+        await self._comms.disconnect(uid, uid, notify=True)
+        await self._loop.run(self.disconnect, uid, uid)
 
     def disconnect(self, sender_id, uid):
         """

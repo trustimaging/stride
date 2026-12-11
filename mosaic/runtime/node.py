@@ -1,6 +1,7 @@
 
 import os
 import uuid
+import signal
 import psutil
 
 import mosaic
@@ -13,6 +14,20 @@ from ..profile import profiler, global_profiler
 
 
 __all__ = ['Node']
+
+
+def describe_exitcode(exitcode):
+    """
+    Describe a process exit code in words, for example ``'killed by SIGSEGV'``.
+
+    """
+    if exitcode is not None and exitcode < 0:
+        try:
+            name = signal.Signals(-exitcode).name
+        except ValueError:
+            name = 'signal %d' % -exitcode
+        return 'killed by %s' % name
+    return 'exited with code %s' % exitcode
 
 
 class Node(Runtime):
@@ -40,6 +55,7 @@ class Node(Runtime):
         self._monitored_node = MonitoredResource(self.uid)
         self._monitor_interval = None
         self._update_interval = None
+        self._stopping = False
 
     async def init(self, **kwargs):
         """
@@ -246,6 +262,48 @@ class Node(Runtime):
         global_profiler.set_remote('monitor')
         super().set_profiler()
 
+    def check_children(self):
+        """
+        Find workers and the warehouse of this node whose process has ended
+        without being stopped (for example killed by a signal), and report
+        them to the monitor, which fails their tasks.
+
+        Returns
+        -------
+        list
+            UIDs of the runtimes found lost in this call.
+
+        """
+        if self._stopping:
+            return []
+
+        children = list(self._own_workers.values())
+        if self._local_warehouse is not None and hasattr(self._local_warehouse, 'subprocess'):
+            children.append(self._local_warehouse)
+
+        lost = []
+        for proxy in children:
+            proc = proxy.subprocess
+            if proc.lost() or proc.stopped():
+                continue
+
+            exitcode = proc.exitcode
+            if exitcode is None:
+                continue
+
+            proc.mark_lost()
+            reason = describe_exitcode(exitcode)
+            self.logger.error('Runtime %s (pid %s) on %s ended unexpectedly: %s'
+                              % (proxy.uid, proc.pid, self.uid, reason))
+
+            self._loop.run(self._comms.send_async, 'monitor',
+                           method='runtime_lost',
+                           uid=proxy.uid,
+                           reason=reason)
+            lost.append(proxy.uid)
+
+        return lost
+
     def resource_monitor(self):
         """
         Monitor reseources available for workers, and worker state.
@@ -254,6 +312,8 @@ class Node(Runtime):
         -------
 
         """
+        self.check_children()
+
         try:
             import GPUtil
             gpus = GPUtil.getGPUs()
@@ -275,6 +335,9 @@ class Node(Runtime):
                                  memory_fraction=gpu.memoryUtil))
 
         for worker_id, worker in self._own_workers.items():
+            if worker.subprocess.lost():
+                continue
+
             resource = self._monitored_node.add_resource('workers', worker_id)
 
             worker_cpu_load = worker.subprocess.cpu_load()
@@ -294,7 +357,8 @@ class Node(Runtime):
             self._monitored_node.sort_resources('workers', 'memory_fraction', desc=True)
 
             for worker_id, worker in sub_resources.items():
-                if self._own_workers[worker_id].subprocess.paused():
+                if self._own_workers[worker_id].subprocess.paused() \
+                        or self._own_workers[worker_id].subprocess.lost():
                     continue
 
                 self._own_workers[worker_id].subprocess.pause_process()
@@ -305,7 +369,8 @@ class Node(Runtime):
             self._monitored_node.sort_resources('workers', 'memory_fraction', desc=False)
 
             for worker_id, worker in sub_resources.items():
-                if self._own_workers[worker_id].subprocess.running():
+                if self._own_workers[worker_id].subprocess.running() \
+                        or self._own_workers[worker_id].subprocess.lost():
                     continue
 
                 self._own_workers[worker_id].subprocess.start_process()
@@ -339,6 +404,8 @@ class Node(Runtime):
         -------
 
         """
+        self._stopping = True
+
         if profiler.tracing:
             profiler.stop()
 

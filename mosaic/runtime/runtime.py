@@ -434,7 +434,12 @@ class Runtime(BaseRPC):
                 res = None
 
                 async with self._exclusive_proxy(worker_queue, safe=safe) as _worker:
-                    res = await func(_worker, *iters)
+                    try:
+                        res = await func(_worker, *iters)
+                    except RuntimeDisconnectedError as exc:
+                        item = iters[0] if len(iters) == 1 else iters
+                        self.logger.error('Lost item %s on %s: %s' % (item, _worker.uid, exc))
+                        raise
 
                 return res
 
