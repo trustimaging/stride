@@ -19,7 +19,7 @@ __all__ = ['Warehouse']
 
 # Broadcast large arrays by slabs (scatter from the root warehouse, then all-gather between
 # node warehouses), so the root sends each array once instead of once per node.
-_SCATTER_BROADCAST = os.environ.get('MOSAIC_SCATTER_BROADCAST', '0') == '1'
+_SCATTER_BROADCAST = os.environ.get('MOSAIC_SCATTER_BROADCAST', '1') == '1'
 _SCATTER_MIN_BYTES = int(os.environ.get('MOSAIC_SCATTER_MIN_BYTES', 1024**2))
 
 
@@ -89,6 +89,12 @@ class Warehouse(Runtime):
                 or self._warehouses[node.uid].uid != warehouse_uid):
             self._warehouses[node.uid] = self.proxy('warehouse', uid=warehouse_uid)
         return self._warehouses[node.uid]
+
+    def _ensure_peer_proxy(self, warehouse_uid):
+        """Return a proxy to another warehouse, given its UID (node warehouses have no ``_nodes``)."""
+        if warehouse_uid not in self._warehouses:
+            self._warehouses[warehouse_uid] = self.proxy('warehouse', uid=warehouse_uid)
+        return self._warehouses[warehouse_uid]
 
     def set_logger(self):
         """
@@ -278,9 +284,9 @@ class Warehouse(Runtime):
 
         if obj_id in self._node_held:
             self._node_held.discard(obj_id)
-            await asyncio.gather(*[self._ensure_warehouse_proxy(node).drop_remote(uid=obj_id, reply=True)
-                                   for node in self._nodes.values()],
-                                 return_exceptions=True)
+            for node in self._nodes.values():
+                proxy = self._ensure_warehouse_proxy(node)
+                await proxy.drop_remote(uid=obj_id)
 
     async def push_remote(self, sender_id, __dict__,
                           uid=None, warehouse_id=None, node_id=None,
@@ -328,7 +334,11 @@ class Warehouse(Runtime):
 
             if scatter_keys:
                 proxies = [self._ensure_warehouse_proxy(node) for node in nodes]
-                tasks.append(self._scatter_push(proxies, __dict__, scatter_keys, uid))
+                # the first time, send the nodes a copy of the object without the large arrays
+                shell = None
+                if obj_id not in self._node_held and obj_id in self._local_warehouse:
+                    shell = self._shell(self._local_warehouse[obj_id], scatter_keys)
+                tasks.append(self._scatter_push(proxies, __dict__, scatter_keys, uid, shell))
                 self._node_held.add(obj_id)
 
             else:
@@ -345,11 +355,23 @@ class Warehouse(Runtime):
 
         elif obj_id in self._node_held:
             # the node warehouses keep a copy, so keep it up to date
-            await asyncio.gather(*[self._ensure_warehouse_proxy(node).push_remote(__dict__=__dict__,
-                                                                                  uid=uid, reply=True)
-                                   for node in self._nodes.values()])
+            tasks = []
+            for node in self._nodes.values():
+                proxy = self._ensure_warehouse_proxy(node)
+                tasks.append(proxy.push_remote(__dict__=__dict__, uid=uid, reply=True))
 
-    async def _scatter_push(self, proxies, __dict__, scatter_keys, uid):
+            await asyncio.gather(*tasks)
+
+    @staticmethod
+    def _shell(obj, keys):
+        """Return a shallow copy of ``obj`` with the attributes in ``keys`` set to None."""
+        shell = object.__new__(type(obj))
+        shell.__dict__.update(obj.__dict__)
+        for key in keys:
+            shell.__dict__[key] = None
+        return shell
+
+    async def _scatter_push(self, proxies, __dict__, scatter_keys, uid, shell=None):
         """
         Push ``__dict__`` to the node warehouses in ``proxies``, splitting the arrays in
         ``scatter_keys`` into one slab per node along their first axis.
@@ -364,7 +386,9 @@ class Warehouse(Runtime):
 
         Each node warehouse keeps its copy of the object, even if the object is not cached,
         so that its workers read it from their own node instead of from the root. The root
-        then forwards later pushes and drops of the object to the nodes.
+        then forwards later pushes and drops of the object to the nodes. On the first push,
+        ``shell`` is a copy of the object without the large arrays, from which the nodes
+        build their copy.
 
         """
         num_slabs = len(proxies)
@@ -384,28 +408,26 @@ class Warehouse(Runtime):
 
             await asyncio.gather(*[proxy.gather_push_remote(__dict__=rest, uid=uid, tag=tag,
                                                             keys=scatter_keys, peers=peers,
-                                                            index=index, reply=True)
+                                                            index=index, shell=shell, reply=True)
                                    for index, proxy in enumerate(proxies)])
 
         finally:
-            await asyncio.gather(*[proxy.drop_remote(uid=tag, reply=True) for proxy in proxies],
-                                 return_exceptions=True)
+            for proxy in proxies:
+                await proxy.drop_remote(uid=tag)
 
-    async def gather_push_remote(self, sender_id, __dict__, uid, tag, keys, peers, index):
+    async def gather_push_remote(self, sender_id, __dict__, uid, tag, keys, peers, index, shell=None):
         """
         All-gather step of a scatter broadcast (see ``_scatter_push``): join the slabs held
-        by ``peers`` under ``tag`` into the arrays ``keys``, then push them into the object.
+        by ``peers`` under ``tag`` into the arrays ``keys``, then set them on this node's copy
+        of the object. Without a copy, it is built from ``shell``.
 
         """
         async def fetch(peer_index):
             if peer_index == index:
                 return self._local_warehouse[tag]
 
-            peer = peers[peer_index]
-            if peer not in self._warehouses:
-                self._warehouses[peer] = self.proxy('warehouse', uid=peer)
-
-            return await self._warehouses[peer].get_remote(uid=tag, reply=True)
+            proxy = self._ensure_peer_proxy(peers[peer_index])
+            return await proxy.get_remote(uid=tag, reply=True)
 
         parts = await asyncio.gather(*[fetch(peer_index) for peer_index in range(len(peers))])
 
@@ -416,9 +438,13 @@ class Warehouse(Runtime):
         # keep a local copy, so this node's workers do not read the object from the root
         obj_id = uid.uid if isinstance(uid, WarehouseObject) else uid
         if obj_id not in self._local_warehouse:
-            self._local_warehouse[obj_id] = await self.get_remote(sender_id, uid=uid)
+            if shell is None:
+                shell = await self.get_remote(sender_id, uid=uid)
+            self._local_warehouse[obj_id] = shell
 
-        await self.push_remote(sender_id, __dict__=__dict__, uid=uid)
+        obj = self._local_warehouse[obj_id]
+        for key, value in __dict__.items():
+            setattr(obj, key, value)
 
     async def pull_remote(self, sender_id, uid, warehouse_id=None, node_id=None, attr=None):
         """
