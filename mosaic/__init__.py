@@ -3,6 +3,9 @@ __version__ = '1.2'
 
 import os
 import asyncio
+import importlib
+import importlib.util
+import threading
 
 from .core import tessera
 from .runtime import Head, Monitor, Node, Worker, Warehouse
@@ -158,6 +161,9 @@ def init(runtime_type='head', runtime_indices=(),
     loop = _runtime.get_event_loop(asyncio_loop=asyncio_loop)
     result = loop.run(_runtime.init, **runtime_config)
 
+    if runtime_type in ('worker', 'warehouse'):
+        _preload_modules()
+
     if profile:
         profiler.start()
 
@@ -169,6 +175,67 @@ def init(runtime_type='head', runtime_indices=(),
             loop.stop()
 
     return result
+
+
+def _registered_preload_modules():
+    """
+    Modules that installed packages register for preloading, as entry points in the
+    ``mosaic.preload`` group (the value of each entry point is a module name). The entry
+    points are read from the package metadata, so no package is imported here. Modules
+    that are not installed are skipped.
+
+    """
+    try:
+        from importlib.metadata import entry_points
+    except ImportError:
+        return []
+
+    try:
+        registered = entry_points(group='mosaic.preload')
+    except TypeError:  # Python < 3.10
+        registered = entry_points().get('mosaic.preload', [])
+
+    modules = []
+    for entry_point in registered:
+        module = entry_point.value.split(':')[0].strip()
+        if module not in modules and importlib.util.find_spec(module.split('.')[0]) is not None:
+            modules.append(module)
+
+    return modules
+
+
+def _preload_modules():
+    """
+    Import modules in a background thread, so that their (often slow) first import
+    overlaps with start-up instead of happening when the first task or object that
+    needs them arrives.
+
+    The modules are the comma-separated list in MOSAIC_PRELOAD. If MOSAIC_PRELOAD is not
+    set, they are the modules that installed packages register in the ``mosaic.preload``
+    entry point group. MOSAIC_PRELOAD set to an empty string turns preloading off.
+
+    """
+    preload_list = os.environ.get('MOSAIC_PRELOAD', None)
+
+    if preload_list is None:
+        modules = _registered_preload_modules()
+        warn = False
+    else:
+        modules = [each.strip() for each in preload_list.split(',') if each.strip()]
+        warn = True
+
+    if not modules:
+        return
+
+    def preload():
+        for module in modules:
+            try:
+                importlib.import_module(module)
+            except Exception as exc:
+                if warn:
+                    default_logger.warning('Could not preload %s: %s' % (module, exc))
+
+    threading.Thread(target=preload, name='mosaic-preload', daemon=True).start()
 
 
 def __getattr__(key):
