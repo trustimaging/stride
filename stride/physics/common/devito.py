@@ -13,6 +13,7 @@ import mosaic
 from mosaic.types import Struct
 
 from . import import_devito as devito
+from .nvml import use_nvml_memory_queries
 from ...problem.base import Gridded
 
 
@@ -1144,3 +1145,5 @@ def config_devito(**kwargs):
     runtime = mosaic.runtime()
     if runtime is not None and runtime.mode == 'local':
         devito_logger.propagate = False
+
+    use_nvml_memory_queries()
