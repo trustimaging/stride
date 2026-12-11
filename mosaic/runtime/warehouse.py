@@ -83,18 +83,23 @@ class Warehouse(Runtime):
         return f'warehouse:{node.uid[len("node:"):]}'
 
     def _ensure_warehouse_proxy(self, node):
-        """Return a proxy to the given node's warehouse, refreshing if its UID changed."""
-        warehouse_uid = self._warehouse_uid_from_node(node)
-        if (node.uid not in self._warehouses
-                or self._warehouses[node.uid].uid != warehouse_uid):
-            self._warehouses[node.uid] = self.proxy('warehouse', uid=warehouse_uid)
-        return self._warehouses[node.uid]
+        """
+        Return a proxy to a warehouse, refreshing it if its UID changed.
 
-    def _ensure_peer_proxy(self, warehouse_uid):
-        """Return a proxy to another warehouse, given its UID (node warehouses have no ``_nodes``)."""
-        if warehouse_uid not in self._warehouses:
-            self._warehouses[warehouse_uid] = self.proxy('warehouse', uid=warehouse_uid)
-        return self._warehouses[warehouse_uid]
+        ``node`` is either a node, whose warehouse is used, or the UID of a warehouse.
+        Node warehouses use the UID form, because they do not hold ``_nodes``.
+
+        """
+        if isinstance(node, str):
+            key = warehouse_uid = node
+        else:
+            key = node.uid
+            warehouse_uid = self._warehouse_uid_from_node(node)
+
+        if (key not in self._warehouses
+                or self._warehouses[key].uid != warehouse_uid):
+            self._warehouses[key] = self.proxy('warehouse', uid=warehouse_uid)
+        return self._warehouses[key]
 
     def set_logger(self):
         """
@@ -284,9 +289,8 @@ class Warehouse(Runtime):
 
         if obj_id in self._node_held:
             self._node_held.discard(obj_id)
-            for node in self._nodes.values():
-                proxy = self._ensure_warehouse_proxy(node)
-                await proxy.drop_remote(uid=obj_id)
+            await asyncio.gather(*[self._ensure_warehouse_proxy(node).drop_remote(uid=obj_id)
+                                   for node in self._nodes.values()])
 
     async def push_remote(self, sender_id, __dict__,
                           uid=None, warehouse_id=None, node_id=None,
@@ -412,8 +416,7 @@ class Warehouse(Runtime):
                                    for index, proxy in enumerate(proxies)])
 
         finally:
-            for proxy in proxies:
-                await proxy.drop_remote(uid=tag)
+            await asyncio.gather(*[proxy.drop_remote(uid=tag) for proxy in proxies])
 
     async def gather_push_remote(self, sender_id, __dict__, uid, tag, keys, peers, index, shell=None):
         """
@@ -426,7 +429,7 @@ class Warehouse(Runtime):
             if peer_index == index:
                 return self._local_warehouse[tag]
 
-            proxy = self._ensure_peer_proxy(peers[peer_index])
+            proxy = self._ensure_warehouse_proxy(peers[peer_index])
             return await proxy.get_remote(uid=tag, reply=True)
 
         parts = await asyncio.gather(*[fetch(peer_index) for peer_index in range(len(peers))])
