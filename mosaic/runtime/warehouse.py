@@ -82,24 +82,31 @@ class Warehouse(Runtime):
         """Derive the warehouse UID from the node."""
         return f'warehouse:{node.uid[len("node:"):]}'
 
+    @staticmethod
+    def _node_uid_from_warehouse_uid(warehouse_uid):
+        """Derive the node UID from the UID of a node warehouse."""
+        return f'node:{warehouse_uid[len("warehouse:"):]}'
+
     def _ensure_warehouse_proxy(self, node):
         """
         Return a proxy to a warehouse, refreshing it if its UID changed.
 
-        ``node`` is either a node, whose warehouse is used, or the UID of a warehouse.
+        ``node`` is either a node, whose warehouse is used, or the UID of a node warehouse.
         Node warehouses use the UID form, because they do not hold ``_nodes``.
+        The proxies are always keyed by node UID.
 
         """
         if isinstance(node, str):
-            key = warehouse_uid = node
+            warehouse_uid = node
+            node_uid = self._node_uid_from_warehouse_uid(warehouse_uid)
         else:
-            key = node.uid
+            node_uid = node.uid
             warehouse_uid = self._warehouse_uid_from_node(node)
 
-        if (key not in self._warehouses
-                or self._warehouses[key].uid != warehouse_uid):
-            self._warehouses[key] = self.proxy('warehouse', uid=warehouse_uid)
-        return self._warehouses[key]
+        if (node_uid not in self._warehouses
+                or self._warehouses[node_uid].uid != warehouse_uid):
+            self._warehouses[node_uid] = self.proxy('warehouse', uid=warehouse_uid)
+        return self._warehouses[node_uid]
 
     def set_logger(self):
         """
