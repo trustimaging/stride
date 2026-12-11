@@ -1,4 +1,5 @@
 
+import os
 import random
 import numpy as np
 import functools
@@ -12,8 +13,11 @@ __all__ = ['maybe_compress', 'decompress']
 try:
     import blosc
 
-    n = blosc.set_nthreads(6)
-    if hasattr('blosc', 'releasegil'):
+    # c-blosc 1.x's internal thread pool has crashed (SIGSEGV in blosc_d)
+    # while decompressing received messages on large runs, so default to
+    # a single thread. Set MOSAIC_BLOSC_THREADS to use more.
+    blosc.set_nthreads(max(1, int(os.environ.get('MOSAIC_BLOSC_THREADS', 1))))
+    if hasattr(blosc, 'set_releasegil'):
         blosc.set_releasegil(True)
 except ImportError:
     blosc = False
