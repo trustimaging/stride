@@ -1,5 +1,6 @@
 
 import os
+import gc
 import glob
 import shutil
 import tempfile
@@ -181,12 +182,20 @@ class IsoAcousticDevito(ProblemTypeBase):
 
         self._cached_subdomains = None
         self._last_dumped_shot_id = None
+        self._gc_frozen = False
 
     def clear_operators(self):
         self.state_operator.devito_operator = None
         self.state_operator_save.devito_operator = None
         self.adjoint_operator.devito_operator = None
         self.dev_grid.clear_cache()
+        self._gc_unfreeze()
+
+    def _gc_unfreeze(self):
+        # let the collector reach the dropped operators again
+        if self._gc_frozen:
+            gc.unfreeze()
+            self._gc_frozen = False
 
     def deallocate_wavefield(self, platform='cpu', deallocate=False, **kwargs):
         if (platform and 'nvidia' in platform) \
@@ -194,6 +203,12 @@ class IsoAcousticDevito(ProblemTypeBase):
                 or deallocate:
             self._wavefield = None
             devito.clear_cache(force=True)
+
+            # after the first collection, what survives (compiled operators, grids) lives as long
+            # as the operators do, so take it out of later collections, which are otherwise slow
+            if not self._gc_frozen:
+                gc.freeze()
+                self._gc_frozen = True
 
     def add_sub_op(self, sub_op):
         sub_op = sub_op(grid=self.grid, parent_grid=self.dev_grid.devito_grid, dtype=self.dev_grid.dtype)
@@ -332,9 +347,9 @@ class IsoAcousticDevito(ProblemTypeBase):
                                       'bitcomp' if self.space.dim > 2 else None)
         save_compression = save_compression if (is_nvidia or is_nvc) and devito.pro_available else None
 
-        # if no previous operator (or the save variant is needed but not yet compiled), generate one
-        if self.state_operator.devito_operator is None \
-                or (save_wavefield and self.state_operator_save.devito_operator is None):
+        # if the variant needed for this run has not been compiled yet, generate it
+        op_needed = self.state_operator_save if save_wavefield else self.state_operator
+        if op_needed.devito_operator is None:
             # Define variables
             src = self.dev_grid.sparse_time_function('src', num=num_sources,
                                                      coordinates=source_coordinates,
@@ -444,13 +459,15 @@ class IsoAcousticDevito(ProblemTypeBase):
             if self.attenuation_power == 2:
                 kwargs['devito_config']['opt'] = 'noop'
 
-            self.state_operator.set_operator(stencil + src_term + rec_term,
-                                             **kwargs)
-            self.state_operator.compile()
+            # only compile the variant this run needs, the other one is compiled when a run first needs it
             if save_wavefield is True:
                 self.state_operator_save.set_operator(stencil + src_term + rec_term + update_saved,
                                                       **kwargs)
                 self.state_operator_save.compile()
+            else:
+                self.state_operator.set_operator(stencil + src_term + rec_term,
+                                                 **kwargs)
+                self.state_operator.compile()
 
         else:
             # If the source/receiver size has changed, then create new functions for them
@@ -1355,7 +1372,9 @@ class IsoAcousticDevito(ProblemTypeBase):
         # Recompile every time if there are sub ops
         if len(self._sub_ops) or recompile:
             self.state_operator.devito_operator = None
+            self.state_operator_save.devito_operator = None
             self.adjoint_operator.devito_operator = None
+            self._gc_unfreeze()
 
         self.logger.perf('(ShotID %d) Selected time stepping scheme %s' %
                          (problem.shot_id, self.kernel,))
