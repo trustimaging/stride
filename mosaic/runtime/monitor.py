@@ -526,6 +526,8 @@ class Monitor(Runtime):
         -------
 
         """
+        self._stopping = True
+
         # Delete files
         if self._init_filename is not None:
             try:
@@ -574,6 +576,35 @@ class Monitor(Runtime):
                 ps_process.kill()
 
         await super().stop(sender_id)
+
+    async def runtime_lost(self, sender_id, uid, reason=None):
+        """
+        Handle a worker or warehouse that its node found had ended
+        unexpectedly. Its connections are closed and every runtime is told
+        that it is disconnected, so that tasks that wait on it fail instead
+        of waiting forever.
+
+        Parameters
+        ----------
+        sender_id : str
+            UID of the node that found the lost runtime.
+        uid : str
+            UID of the lost runtime.
+        reason : str, optional
+            How the process ended, for example ``'killed by SIGSEGV'``.
+
+        Returns
+        -------
+
+        """
+        if self._stopping or uid in self._disconnected_runtimes:
+            return
+
+        self.logger.error('Lost runtime %s on %s (%s), its pending tasks will fail'
+                          % (uid, sender_id, reason or 'unknown reason'))
+
+        await self._comms.disconnect(uid, uid, notify=True)
+        self.disconnect(uid, uid)
 
     def disconnect(self, sender_id, uid):
         """

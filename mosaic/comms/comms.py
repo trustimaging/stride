@@ -688,6 +688,9 @@ class OutboundConnection(Connection):
         if self._heartbeat_attempts == 0:
             # Detach so stop_heartbeat() in the cleanup chain can't cancel us.
             self._heartbeat_timeout = None
+            self._runtime.logger.error('Lost runtime %s: no reply to %d heartbeats, '
+                                       'its pending tasks will fail'
+                                       % (self.uid, self._heartbeat_max_attempts))
             await self._comms.disconnect(self.uid, self.uid, notify=True)
             await self._loop.run(self._runtime.disconnect, self.uid, self.uid)
             return
