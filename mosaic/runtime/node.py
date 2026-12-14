@@ -40,7 +40,6 @@ class Node(Runtime):
         self._monitored_node = MonitoredResource(self.uid)
         self._monitor_interval = None
         self._update_interval = None
-        self._stopping = False
 
     async def init(self, **kwargs):
         """

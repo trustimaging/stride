@@ -187,6 +187,7 @@ class Runtime(BaseRPC):
         self._artifact_warehouse = None
         self._disconnected_runtimes = set()
         self._on_worker_count_changed = []
+        self._stopping = False
 
         cache_fraction = float(os.environ.get('MOSAIC_RUNTIME_CACHE_MEM', 0.01))
         cache_size = min(cache_fraction*memory_limit(), 1*1024**3)
@@ -1073,6 +1074,8 @@ class Runtime(BaseRPC):
         -------
 
         """
+        self._stopping = True
+
         if profiler.tracing:
             profiler.stop()
 

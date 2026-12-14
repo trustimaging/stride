@@ -83,8 +83,6 @@ class Monitor(Runtime):
         self._dirty_tessera = set()
         self._dirty_tasks = set()
 
-        self._stopping = False
-
         now = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
         self._profile_filename = '%s.profile.h5' % now
         self._init_filename = None
