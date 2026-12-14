@@ -602,16 +602,11 @@ class Monitor(Runtime):
         if self._stopping or uid in self._disconnected_runtimes:
             return
 
-        pending = [task_uid for task_uid in self._runtime_tasks.get(uid, [])
-                   if task_uid in self._monitored_tasks
-                   and self._monitored_tasks[task_uid].state not in ['done', 'failed', 'collected']]
-
-        self.logger.error('Lost runtime %s on %s (%s), %d pending task(s) will fail: %s'
-                          % (uid, sender_id, reason or 'unknown reason',
-                             len(pending), ', '.join(pending) or '-'))
+        self.logger.error('Lost runtime %s on %s (%s), its pending tasks will fail'
+                          % (uid, sender_id, reason or 'unknown reason'))
 
         await self._comms.disconnect(uid, uid, notify=True)
-        await self._loop.run(self.disconnect, uid, uid)
+        self.disconnect(uid, uid)
 
     def disconnect(self, sender_id, uid):
         """
