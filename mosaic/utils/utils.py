@@ -1,5 +1,6 @@
 
 import sys
+import signal
 import psutil
 import asyncio
 import traceback
@@ -8,7 +9,7 @@ import threading
 import mosaic
 
 __all__ = ['sizeof', 'remote_sizeof', 'set_main_thread', 'memory_limit',
-           'memory_used', 'cpu_count', 'gpu_count', 'MultiError']
+           'memory_used', 'cpu_count', 'gpu_count', 'describe_exitcode', 'MultiError']
 
 
 def sizeof(obj, seen=None):
@@ -235,6 +236,20 @@ def gpu_count():
         return None
 
     return len(gpus)
+
+
+def describe_exitcode(exitcode):
+    """
+    Describe a process exit code in words, for example ``'killed by SIGSEGV'``.
+
+    """
+    if exitcode is not None and exitcode < 0:
+        try:
+            name = signal.Signals(-exitcode).name
+        except ValueError:
+            name = 'signal %d' % -exitcode
+        return 'killed by %s' % name
+    return 'exited with code %s' % exitcode
 
 
 class MultiError(Exception):

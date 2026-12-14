@@ -1,7 +1,6 @@
 
 import os
 import uuid
-import signal
 import psutil
 
 import mosaic
@@ -9,25 +8,11 @@ from .runtime import Runtime, RuntimeProxy
 from .monitor import MonitoredResource
 from ..utils import LoggerManager
 from ..utils import subprocess
-from ..utils.utils import memory_limit, cpu_count
+from ..utils.utils import memory_limit, cpu_count, describe_exitcode
 from ..profile import profiler, global_profiler
 
 
 __all__ = ['Node']
-
-
-def describe_exitcode(exitcode):
-    """
-    Describe a process exit code in words, for example ``'killed by SIGSEGV'``.
-
-    """
-    if exitcode is not None and exitcode < 0:
-        try:
-            name = signal.Signals(-exitcode).name
-        except ValueError:
-            name = 'signal %d' % -exitcode
-        return 'killed by %s' % name
-    return 'exited with code %s' % exitcode
 
 
 class Node(Runtime):
