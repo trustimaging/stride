@@ -17,6 +17,10 @@ from ..profile import global_profiler
 __all__ = ['Warehouse']
 
 
+def _select(obj, select):
+    return obj if select is None else select(obj)
+
+
 # Broadcast large arrays by slabs (scatter from the root warehouse, then all-gather between
 # node warehouses), so the root sends each array once instead of once per node.
 _SCATTER_BROADCAST = os.environ.get('MOSAIC_SCATTER_BROADCAST', '1') == '1'
@@ -170,7 +174,7 @@ class Warehouse(Runtime):
         if publish:
             await self.publish(sender_id, uid)
 
-    async def get_remote(self, sender_id, uid, warehouse_id=None, node_id=None, **kwargs):
+    async def get_remote(self, sender_id, uid, warehouse_id=None, node_id=None, select=None, **kwargs):
         """
         Retrieve an object from the warehouse.
 
@@ -180,6 +184,9 @@ class Warehouse(Runtime):
         uid
         warehouse_id
         node_id
+        select : callable, optional
+            Applied to the object by the warehouse that holds it, so that only the result
+            is sent back (e.g. one slab of a large array). Selected results are never cached.
 
         Returns
         -------
@@ -193,7 +200,7 @@ class Warehouse(Runtime):
             obj_id = uid
 
         if obj_id in self._local_warehouse:
-            return self._local_warehouse[obj_id]
+            return _select(self._local_warehouse[obj_id], select)
 
         if warehouse_id == self.uid or (node_id is None and warehouse_id is None):
             retries = 0
@@ -206,16 +213,16 @@ class Warehouse(Runtime):
                     break
 
             if obj_id in self._local_warehouse:
-                return self._local_warehouse[obj_id]
+                return _select(self._local_warehouse[obj_id], select)
 
             raise KeyError('%s is not available in %s' % (obj_id, self.uid))
 
         if node_id not in self._warehouses:
             self._warehouses[node_id] = self.proxy(uid=warehouse_id)
 
-        obj = await self._warehouses[node_id].get_remote(uid=uid, reply=True)
+        obj = await self._warehouses[node_id].get_remote(uid=uid, select=select, reply=True)
 
-        if hasattr(obj, 'cached') and obj.cached:
+        if select is None and hasattr(obj, 'cached') and obj.cached:
             self._local_warehouse[obj_id] = obj
 
         return obj
