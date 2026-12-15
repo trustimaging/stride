@@ -436,10 +436,7 @@ class StructuredData(Data):
             if prec_factor > 1e-31:
                 num_points = np.prod(prec.shape)
                 prec_factor = prec_scale * num_points / prec_factor
-                scaled = prec.data * prec_factor
-                scaled += 1
-                prec.data[:] = scaled
-                del scaled
+                prec.data[:] = prec.data * prec_factor + 1
                 if prec_op is not None:
                     prec.data[:] = prec_op(prec.data)
 
