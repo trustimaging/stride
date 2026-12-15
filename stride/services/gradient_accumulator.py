@@ -227,7 +227,8 @@ class GradientAccumulator:
 
             # downloaded in parallel, summed here one at a time as each arrives
             downloads = self._download_many(
-                counter, sorted(newly_available, key=_shot_id_from_key))
+                counter, sorted(newly_available, key=_shot_id_from_key)
+            )
             for key, obj in downloads:
                 if obj is None:
                     continue
