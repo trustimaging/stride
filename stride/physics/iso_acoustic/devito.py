@@ -182,33 +182,27 @@ class IsoAcousticDevito(ProblemTypeBase):
 
         self._cached_subdomains = None
         self._last_dumped_shot_id = None
-        self._gc_frozen = False
 
     def clear_operators(self):
         self.state_operator.devito_operator = None
         self.state_operator_save.devito_operator = None
         self.adjoint_operator.devito_operator = None
         self.dev_grid.clear_cache()
-        self._gc_unfreeze()
-
-    def _gc_unfreeze(self):
-        # let the collector reach the dropped operators again
-        if self._gc_frozen:
-            gc.unfreeze()
-            self._gc_frozen = False
 
     def deallocate_wavefield(self, platform='cpu', deallocate=False, **kwargs):
         if (platform and 'nvidia' in platform) \
                 or (devito.pro_available and isinstance(self._wavefield, devito.CompressedTimeFunction)) \
                 or deallocate:
             self._wavefield = None
-            devito.clear_cache(force=True)
 
-            # after the first collection, what survives (compiled operators, grids) lives as long
-            # as the operators do, so take it out of later collections, which are otherwise slow
-            if not self._gc_frozen:
+            # devito's forced clear runs a full gc.collect(), freeze the heap so that collection is cheap,
+            # then run a single full collection once the caches are clear
+            try:
                 gc.freeze()
-                self._gc_frozen = True
+                devito.clear_cache(force=True)
+            finally:
+                gc.unfreeze()
+            gc.collect()
 
     def add_sub_op(self, sub_op):
         sub_op = sub_op(grid=self.grid, parent_grid=self.dev_grid.devito_grid, dtype=self.dev_grid.dtype)
@@ -1374,7 +1368,6 @@ class IsoAcousticDevito(ProblemTypeBase):
             self.state_operator.devito_operator = None
             self.state_operator_save.devito_operator = None
             self.adjoint_operator.devito_operator = None
-            self._gc_unfreeze()
 
         self.logger.perf('(ShotID %d) Selected time stepping scheme %s' %
                          (problem.shot_id, self.kernel,))
