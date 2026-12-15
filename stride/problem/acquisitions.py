@@ -1405,7 +1405,7 @@ class Acquisitions(ProblemBase):
                 return
 
             mosaic.logger().perf(
-                f'Artifact store: byte-range reading geometry from {h5_key}'
+                f'Artifact store: byte-range reading acquisitions from {h5_key}'
             )
 
             # Byte-range reads via s3fs
@@ -1418,7 +1418,7 @@ class Acquisitions(ProblemBase):
 
     def _load_from_artifact_sidecar(self, h5_key, filter=None, **kwargs):
         """
-        Parse geometry from ``<name>.meta.h5`` beside the Acquisitions HDF5
+        Load acquisitions from ``<name>.meta.h5`` beside the Acquisitions HDF5
         in the artifact store: the same file without its traces, made where
         the data was local. It is read whole, in one request, instead of
         several byte-range requests for every shot in the big file.
@@ -1454,7 +1454,7 @@ class Acquisitions(ProblemBase):
                                          f'{source_size} bytes, not {source_info["size"]}, not used')
                     return False
 
-                mosaic.logger().perf(f'Artifact store: reading geometry from {sidecar}')
+                mosaic.logger().perf(f'Artifact store: reading acquisitions from {sidecar}')
 
                 # as Saved.load, with the traces wired to the big file
                 description = file.load(filter=filter)
