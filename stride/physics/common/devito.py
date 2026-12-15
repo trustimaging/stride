@@ -1,6 +1,7 @@
 
 import os
 import gc
+from time import perf_counter
 import sympy
 import logging
 import functools
@@ -12,6 +13,7 @@ import mosaic
 from mosaic.types import Struct
 
 from . import import_devito as devito
+from .nvml import use_nvml_memory_queries
 from ...problem.base import Gridded
 
 
@@ -147,6 +149,17 @@ class PMLPartial(devito.SubDomain):
         return domain
 
 
+def _same_arg(arg, _arg):
+    # arrays (e.g. sparse function coordinates) must be compared element-wise,
+    # bool(array == array) raises and used to be treated as a match
+    if isinstance(arg, np.ndarray) or isinstance(_arg, np.ndarray):
+        return np.array_equal(np.asarray(arg), np.asarray(_arg))
+    try:
+        return bool(arg == _arg)
+    except ValueError:
+        return False
+
+
 def _cached(func):
 
     @functools.wraps(func)
@@ -160,18 +173,8 @@ def _cached(func):
             if fun is not None:
                 _args, _kwargs = self.cached_args[name]
 
-                same_args = True
-                for arg, _arg in zip(args, _args):
-                    try:
-                        same_args = same_args and bool(arg == _arg)
-                    except ValueError:
-                        pass
-
-                for arg, _arg in zip(kwargs.values(), _kwargs.values()):
-                    try:
-                        same_args = same_args and bool(arg == _arg)
-                    except ValueError:
-                        pass
+                same_args = all(_same_arg(arg, _arg) for arg, _arg in zip(args, _args)) and \
+                    all(_same_arg(arg, _arg) for arg, _arg in zip(kwargs.values(), _kwargs.values()))
 
                 if same_args:
                     return fun
@@ -542,10 +545,13 @@ class GridDevito(Gridded):
                                      deriv_order=1, fd_order=1):
         offset = offset or (0, 0)
 
-        time_under, buffer_size = self._time_undersampled('time_under_d', factor, time_bounds, offset)
-
         deriv = devito.Derivative(fun, (fun.dimensions[0], deriv_order), fd_order=fd_order)
-        deriv = deriv.xreplace({fun.dimensions[0]: time_under})
+
+        # Without an offset, keep the function's own undersampled time dimension. A new dimension
+        # leaves the old one's factor in the code that streams the function, with no value for it
+        if offset != (0, 0) or not fun.dimensions[0].is_Conditional:
+            time_under, buffer_size = self._time_undersampled('time_under_d', factor, time_bounds, offset)
+            deriv = deriv.xreplace({fun.dimensions[0]: time_under})
 
         return deriv
 
@@ -993,7 +999,9 @@ class OperatorDevito:
 
         default_config.update(devito_config)
 
-        context = {'log-level': 'DEBUG' if log_level in ['perf', 'debug'] else 'INFO'}
+        # Devito turns basic profiling into advanced profiling (a GPU sync after every
+        # section) when its log level is DEBUG or PERF, so only use DEBUG when debugging
+        context = {'log-level': 'DEBUG' if log_level == 'debug' else 'INFO'}
         compiler_config = {}
         for key, value in default_config.items():
             if key in devito.configuration and key != 'opt':
@@ -1067,7 +1075,9 @@ class OperatorDevito:
                 except KeyError:
                     pass
 
+            start = perf_counter()
             self.devito_operator.apply(**runtime_kwargs)
+            mosaic.logger().perf('Operator `%s` ran in %.2f s' % (self.name, perf_counter() - start))
 
 
 def config_devito(**kwargs):
@@ -1078,7 +1088,7 @@ def config_devito(**kwargs):
         'autotuning': ['aggressive', 'runtime'],
         'develop-mode': False,
         'mpi': False,
-        'log-level': 'DEBUG' if log_level in ['perf', 'debug'] else 'INFO',
+        'log-level': 'DEBUG' if log_level == 'debug' else 'INFO',
     }
 
     compiler = os.getenv('DEVITO_COMPILER', None)
@@ -1135,3 +1145,5 @@ def config_devito(**kwargs):
     runtime = mosaic.runtime()
     if runtime is not None and runtime.mode == 'local':
         devito_logger.propagate = False
+
+    use_nvml_memory_queries()

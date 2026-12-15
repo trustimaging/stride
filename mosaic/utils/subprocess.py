@@ -125,7 +125,7 @@ class Subprocess:
         """
         Current state of the process.
 
-        It could be ``pending``, ``running``, ``paused`` or ``stopped``.
+        It could be ``pending``, ``running``, ``paused``, ``stopped`` or ``lost``.
 
         """
         return self._state
@@ -151,6 +151,44 @@ class Subprocess:
 
         """
         return self._state == 'paused'
+
+    @property
+    def exitcode(self):
+        """
+        Exit code of the process, or ``None`` if it has not exited (or not started).
+        A negative value ``-N`` means the process was ended by signal ``N``.
+
+        """
+        if self._ps_process is None:
+            return None
+        try:
+            return self._mp_process.exitcode
+        except (ValueError, AssertionError):
+            return None
+
+    def mark_lost(self):
+        """
+        Record that the process ended without being stopped, so that it is
+        not paused, resumed or reported again.
+
+        Returns
+        -------
+
+        """
+        self._state = 'lost'
+        if self in _open_processes:
+            _open_processes.remove(self)
+
+    def lost(self):
+        """
+        Whether or not the process ended without being stopped.
+
+        Returns
+        -------
+        bool
+
+        """
+        return self._state == 'lost'
 
     def stopped(self):
         """

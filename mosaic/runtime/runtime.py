@@ -187,6 +187,7 @@ class Runtime(BaseRPC):
         self._artifact_warehouse = None
         self._disconnected_runtimes = set()
         self._on_worker_count_changed = []
+        self._stopping = False
 
         cache_fraction = float(os.environ.get('MOSAIC_RUNTIME_CACHE_MEM', 0.01))
         cache_size = min(cache_fraction*memory_limit(), 1*1024**3)
@@ -265,7 +266,7 @@ class Runtime(BaseRPC):
             self.set_profiler()
 
         # Start maintenance loop
-        if self.uid == 'head' or 'worker' in self.uid:
+        if self.uid == 'head':
             maintenance_interval = max(0.5, min(len(self._workers)*0.5, 60))
         else:
             maintenance_interval = 0.5
@@ -434,7 +435,12 @@ class Runtime(BaseRPC):
                 res = None
 
                 async with self._exclusive_proxy(worker_queue, safe=safe) as _worker:
-                    res = await func(_worker, *iters)
+                    try:
+                        res = await func(_worker, *iters)
+                    except RuntimeDisconnectedError as exc:
+                        item = iters[0] if len(iters) == 1 else iters
+                        self.logger.error('Lost item %s on %s: %s' % (item, _worker.uid, exc))
+                        raise
 
                 return res
 
@@ -1068,6 +1074,8 @@ class Runtime(BaseRPC):
         -------
 
         """
+        self._stopping = True
+
         if profiler.tracing:
             profiler.stop()
 

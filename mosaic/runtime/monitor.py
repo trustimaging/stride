@@ -183,6 +183,7 @@ class Monitor(Runtime):
         ssh_commands = os.environ.get('SSH_COMMANDS', None)
         ssh_commands = ssh_commands + ';' if ssh_commands else ''
         reuse_head = '--reuse-head' if self.reuse_head else '--free-head'
+        mps = '--mps' if kwargs.get('mps', False) else '--no-mps'
 
         in_slurm = os.environ.get('SLURM_NODELIST', None) is not None
 
@@ -196,7 +197,7 @@ class Monitor(Runtime):
                           f'--monitor-address {runtime_address} --monitor-port {runtime_port} '
                           f'--pubsub-port {pubsub_port} '
                           f'-n {num_nodes} -nw {num_workers} -nth {num_threads} '
-                          f'--cluster --{log_level} {reuse_head}')
+                          f'--cluster --{log_level} {reuse_head} {mps}')
 
             if in_slurm:
                 cpu_mask = _cpu_mask(1, 1, num_cpus)
@@ -525,6 +526,8 @@ class Monitor(Runtime):
         -------
 
         """
+        self._stopping = True
+
         # Delete files
         if self._init_filename is not None:
             try:
@@ -573,6 +576,35 @@ class Monitor(Runtime):
                 ps_process.kill()
 
         await super().stop(sender_id)
+
+    async def runtime_lost(self, sender_id, uid, reason=None):
+        """
+        Handle a worker or warehouse that its node found had ended
+        unexpectedly. Its connections are closed and every runtime is told
+        that it is disconnected, so that tasks that wait on it fail instead
+        of waiting forever.
+
+        Parameters
+        ----------
+        sender_id : str
+            UID of the node that found the lost runtime.
+        uid : str
+            UID of the lost runtime.
+        reason : str, optional
+            How the process ended, for example ``'killed by SIGSEGV'``.
+
+        Returns
+        -------
+
+        """
+        if self._stopping or uid in self._disconnected_runtimes:
+            return
+
+        self.logger.error('Lost runtime %s on %s (%s), its pending tasks will fail'
+                          % (uid, sender_id, reason or 'unknown reason'))
+
+        await self._comms.disconnect(uid, uid, notify=True)
+        self.disconnect(uid, uid)
 
     def disconnect(self, sender_id, uid):
         """
