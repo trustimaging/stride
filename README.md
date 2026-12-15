@@ -188,6 +188,13 @@ mrun --mps --reuse-head -n $SLURM_NNODES -nw 16 -nth 4 python inverse.py
 Use the number of physical cores per node divided by the number of workers for ``-nth``.
 ``--mps`` starts one MPS daemon per node, in a temporary directory unique to the job, and stops it when the node exits.
 
+Every worker and warehouse imports stride's slow-to-import dependencies (devito, sympy, scipy, h5py, numba)
+in a background thread at start-up, so that the first iteration does not wait for them. Stride registers this list
+in its package metadata (the ``mosaic.preload`` entry points in ``setup.py``), so it applies after
+``pip install`` or ``pip install -e .``, and not when stride is only on ``PYTHONPATH``. To import other modules,
+set ``MOSAIC_PRELOAD`` to a comma-separated list, which replaces the default, for example
+``export MOSAIC_PRELOAD=devito,devitopro,scipy.signal,h5py,numba.cuda``. To turn preloading off, set ``MOSAIC_PRELOAD=``.
+
 ## Citing Stride
 
 If you use Stride in your research, please cite our [paper](https://doi.org/10.1016/j.cmpb.2022.106855):

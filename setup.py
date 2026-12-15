@@ -59,7 +59,18 @@ setup(
             'mprof=mosaic.cli.mprof:go',
             'findomp=mosaic.cli.findomp:go',
             'plot=stride.cli.plot:go',
-        ]
+        ],
+        # slow-to-import modules that mosaic workers and warehouses preload at start-up,
+        # in a background thread; not stride itself, whose import must run in the main thread
+        'mosaic.preload': [
+            'sympy=sympy',
+            'devito=devito',
+            'devitopro=devitopro',
+            'scipy.ndimage=scipy.ndimage',
+            'scipy.signal=scipy.signal',
+            'h5py=h5py',
+            'numba=numba',
+        ],
     },
     zip_safe=False,
     test_suite='tests'

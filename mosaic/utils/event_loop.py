@@ -396,9 +396,23 @@ class EventLoop:
         kwargs = kwargs or {}
 
         async def _interval():
+            last_error = None
             while not self._stop.is_set():
                 await asyncio.sleep(interval)
-                await self.run(coro, *args, **kwargs)
+                try:
+                    await self.run(coro, *args, **kwargs)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    # an exception here used to end the recurring task without
+                    # a trace; log it (once per new error) and keep the task running
+                    if repr(exc) == last_error:
+                        continue
+                    last_error = repr(exc)
+                    runtime = mosaic.runtime()
+                    if runtime is not None and getattr(runtime, 'logger', None) is not None:
+                        runtime.logger.error('Recurring task %s failed: %r'
+                                             % (getattr(coro, '__name__', coro), exc))
 
         future = asyncio.run_coroutine_threadsafe(_interval(), self._loop)
         self._recurring_tasks.add(future)
