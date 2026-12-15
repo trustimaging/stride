@@ -1,5 +1,6 @@
 
 import os
+import gc
 import glob
 import shutil
 import tempfile
@@ -193,7 +194,15 @@ class IsoAcousticDevito(ProblemTypeBase):
                 or (devito.pro_available and isinstance(self._wavefield, devito.CompressedTimeFunction)) \
                 or deallocate:
             self._wavefield = None
-            devito.clear_cache(force=True)
+
+            # devito's forced clear runs a full gc.collect(), freeze the heap so that collection is cheap,
+            # then run a single full collection once the caches are clear
+            try:
+                gc.freeze()
+                devito.clear_cache(force=True)
+            finally:
+                gc.unfreeze()
+            gc.collect()
 
     def add_sub_op(self, sub_op):
         sub_op = sub_op(grid=self.grid, parent_grid=self.dev_grid.devito_grid, dtype=self.dev_grid.dtype)

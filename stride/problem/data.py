@@ -440,8 +440,10 @@ class StructuredData(Data):
                 if prec_op is not None:
                     prec.data[:] = prec_op(prec.data)
 
+                # same arithmetic as indexing with the mask, without gathering and scattering
                 non_zero = np.abs(prec.data) > 0.
-                self.data[non_zero] *= 1/prec.data[non_zero]
+                inv_prec = np.divide(1, prec.data, where=non_zero)
+                np.multiply(self.data, inv_prec, out=self.data, where=non_zero)
 
         return self
 
