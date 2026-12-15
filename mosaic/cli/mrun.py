@@ -7,6 +7,7 @@ from .. import init, stop, runtime
 from ..comms import get_hostname
 from ..utils import subprocess
 from ..utils.logger import _stdout, _stderr
+from ..utils.mps import start_mps
 
 
 @click.command()
@@ -47,6 +48,8 @@ from ..utils.logger import _stdout, _stderr
               help='whether to create workers in the head node')
 @click.option('--dynamic', is_flag=True, default=False, show_default=True,
               help='enable dynamic mode (monitor waits for nodes; nodes read monitor address from env vars)')
+@click.option('--mps/--no-mps', default=False, required=True, show_default=True,
+              help='start an NVIDIA MPS daemon on every node, so workers that share a GPU run concurrently')
 # log level
 @click.option('--perf', 'log_level', flag_value='perf', default='perf', show_default=True,
               help='set log level to PERF')
@@ -66,6 +69,7 @@ def go(cmd=None, **kwargs):
     local = kwargs.get('local', False)
     dynamic = kwargs.get('dynamic', False)
     reuse_head = kwargs.get('reuse_head', False)
+    mps = kwargs.get('mps', False)
 
     if runtime_indices is not None:
         runtime_indices = tuple([int(i) for i in runtime_indices.split(':')])
@@ -114,6 +118,10 @@ def go(cmd=None, **kwargs):
     else:
         mode = 'cluster'
 
+    # Start MPS on the nodes that run workers, before any worker is spawned
+    if mps and (runtime_type == 'node' or (runtime_type is None and mode == 'local')):
+        start_mps()
+
     runtime_config = {
         'runtime_indices': runtime_indices,
         'address': kwargs.get('address', None),
@@ -126,6 +134,7 @@ def go(cmd=None, **kwargs):
         'num_threads': num_threads,
         'mode': mode,
         'reuse_head': reuse_head,
+        'mps': mps,
         'log_level': log_level,
         'profile': profile,
         'node_list': node_list,

@@ -1,8 +1,11 @@
 
+import os
 import uuid
 import pickle
 import asyncio
 import inspect
+import weakref
+import functools
 from abc import abstractmethod
 from collections import OrderedDict
 
@@ -38,6 +41,77 @@ async def _maybe_sum(a, b):
         return a + b
 
 
+# running totals owned by the gradient reduction (Variable.adjoint's redux), by id
+_redux_owned = weakref.WeakValueDictionary()
+
+
+def _redux_own(g):
+    """
+    Return ``g`` if the reduction already owns it, else a copy of it that it owns.
+    Immutable values (None, numbers) are returned as they are.
+    """
+    if isinstance(g, tuple):
+        return tuple(_redux_own(x) for x in g)
+
+    if g is None or isinstance(g, (int, float, complex)):
+        return g
+
+    if _redux_owned.get(id(g)) is g:
+        return g
+
+    g = g.copy()
+    _redux_owned[id(g)] = g
+    return g
+
+
+def _redux_iadd(a, b):
+    """
+    Add ``b`` into ``a`` (owned by the reduction) in place. If ``a`` had no ``grad`` or
+    ``prec`` and takes ``b``'s object, that object is copied, so later in-place adds never
+    write into ``b``'s.
+    """
+    a += b
+
+    for attr in ('grad', 'prec'):
+        b_attr = getattr(b, attr, None)
+        if b_attr is not None and getattr(a, attr, None) is b_attr:
+            setattr(a, attr, b_attr.copy())
+
+    return a
+
+
+async def _maybe_iadd(a, b):
+    """
+    ``_maybe_sum`` for the warehouse's running total ``a`` in ``Variable.adjoint``'s redux.
+
+    The first gradient is returned as it is, as in ``_maybe_sum``. From the second on, ``a``
+    is copied once (it may also be held elsewhere, e.g. stored in the warehouse under its own
+    key) and every gradient is added into that copy in place, instead of copying the whole
+    total for every shot. ``b`` is never modified.
+    """
+    if isinstance(a, types.awaitable_types):
+        a = await a.result()
+
+    if isinstance(b, types.awaitable_types):
+        b = await b.result()
+
+    if b is None:
+        return a
+
+    elif a is None:
+        return b
+
+    a = _redux_own(a)
+
+    if isinstance(a, tuple) and not isinstance(b, tuple):
+        return _redux_iadd(a[0], b), a[1]
+    elif not isinstance(a, tuple) and isinstance(b, tuple):
+        return _redux_iadd(a, b[0]), b[1]
+    elif isinstance(a, tuple) and isinstance(b, tuple):
+        return _redux_iadd(a[0], b[0]), _redux_iadd(a[1], b[1])
+    return _redux_iadd(a, b)
+
+
 def _serialise_grad(result):
     """
     Turn a redux closure's result into a ``{suffix: bytes}`` dict for the
@@ -53,6 +127,136 @@ def _serialise_grad(result):
     if grad is None:
         return {}
     return {'grad': pickle.dumps(grad)}
+
+
+# Reduce-scatter of the per-warehouse partial gradients (on by default, STRIDE_REDUX_SCATTER=0 turns it off)
+#
+# Without it, the variable's runtime pulls the whole partial of every warehouse one after the other,
+# so the time grows linearly with the number of nodes. With it, the extended grid is cut into one
+# slab per warehouse along its first axis:
+#
+#   1. scatter: warehouse k pulls slab k of every other partial and adds it into slab k of its own
+#      partial, in place. All warehouses do this at the same time, and each one receives about one
+#      partial's worth of data, whatever the number of warehouses.
+#   2. gather: the variable's runtime pulls the summed slab k from every warehouse k, at the same
+#      time, and adds it into the matching slab of the variable's gradient (and preconditioner).
+#
+# Each warehouse writes only its own slab k, and other warehouses read only their slabs j != k, so
+# the in-place writes never overlap a read.
+
+
+def _redux_bounds(size, k, num):
+    """
+    Rows ``[lo, hi)`` of slab ``k`` out of ``num``, along an axis of ``size`` rows. ``size`` does
+    not have to be a multiple of ``num``: the slabs cover every row exactly once and their sizes
+    differ by at most one row. If ``num > size``, some slabs are empty, which is also correct.
+    """
+    return k * size // num, (k + 1) * size // num
+
+
+def _redux_meta(partial):
+    """
+    Shape, dtype and prec presence of a partial's gradient, or None if the scatter cannot handle
+    it (the reduction then falls back to pulling the whole partials).
+    """
+    if not isinstance(partial, (list, tuple)) or not len(partial):
+        return None
+
+    grad = partial[0]
+    if not hasattr(grad, 'extended_data') or getattr(grad, 'compressed', False) \
+            or getattr(grad, 'grad', None) is not None:
+        return None
+
+    prec = getattr(grad, 'prec', None)
+    if prec is not None and (getattr(prec, 'compressed', False)
+                             or prec.extended_data.shape != grad.extended_data.shape):
+        return None
+
+    return tuple(grad.extended_data.shape), str(grad.extended_data.dtype), prec is not None
+
+
+def _redux_slab(k, num, partial):
+    """Slab ``k`` (out of ``num``) of a partial's gradient and preconditioner."""
+    grad = partial[0]
+    lo, hi = _redux_bounds(grad.extended_data.shape[0], k, num)
+    prec = grad.prec.extended_data[lo:hi] if grad.prec is not None else None
+    return grad.extended_data[lo:hi], prec
+
+
+async def _redux_get_slab(ref, k, num):
+    # ask the warehouse that owns the partial: all partials share the same key
+    owner = mosaic.runtime().proxy(uid=ref.warehouse_id)
+    return k, await owner.get_remote(uid=ref, select=functools.partial(_redux_slab, k, num), reply=True)
+
+
+async def _redux_scatter(partial, k, refs):
+    """Add slab ``k`` of every other partial into slab ``k`` of this warehouse's partial."""
+    # The warehouse holds the partial as a list with one entry per gradient input of the op
+    # (see Variable.adjoint's redux), and exec_remote stores what this returns under the same
+    # key, so the list is kept and only its first entry, the gradient, is replaced. That gradient
+    # may also be held elsewhere (see _maybe_iadd), so it is copied before the in-place adds,
+    # unless the reduction already owns it.
+    num = len(refs)
+    grad = _redux_own(partial[0])
+    lo, hi = _redux_bounds(grad.extended_data.shape[0], k, num)
+    grad_slab = grad.extended_data[lo:hi]
+    prec_slab = grad.prec.extended_data[lo:hi] if grad.prec is not None else None
+
+    pulls = [_redux_get_slab(ref, k, num) for i, ref in enumerate(refs) if i != k]
+    for pull in asyncio.as_completed(pulls):
+        _, (other_grad, other_prec) = await pull
+        grad_slab += other_grad
+        if prec_slab is not None:
+            prec_slab += other_prec
+
+    return [grad, *partial[1:]]
+
+
+def _redux_fits(meta, grad):
+    """Whether the summed slabs of partials with ``meta`` can be added straight into ``grad``."""
+    shape, _, has_prec = meta
+    if not hasattr(grad, 'extended_data') or tuple(grad.extended_data.shape) != shape:
+        return False
+
+    if has_prec:
+        prec = getattr(grad, 'prec', None)
+        if prec is None or tuple(prec.extended_data.shape) != shape:
+            return False
+
+    return True
+
+
+async def _redux_scatter_gather(refs, grad):
+    """
+    Sum the partials in ``refs`` (one per warehouse) into ``grad``, the variable's gradient, by
+    reduce-scatter and gather. Returns the references left to pull: none, or all of them if the
+    partials cannot be scattered (nothing is changed then).
+    """
+    runtime = mosaic.runtime()
+
+    metas = await asyncio.gather(*[
+        runtime.proxy(uid=ref.warehouse_id).get_remote(uid=ref, select=_redux_meta, reply=True)
+        for ref in refs
+    ])
+    if metas[0] is None or any(meta != metas[0] for meta in metas) or not _redux_fits(metas[0], grad):
+        return refs
+
+    await asyncio.gather(*[
+        runtime.proxy(uid=ref.warehouse_id).exec_remote(uid=ref, func=_redux_scatter,
+                                                        func_args=(k, refs), reply=True)
+        for k, ref in enumerate(refs)
+    ])
+
+    num = len(refs)
+    pulls = [_redux_get_slab(ref, k, num) for k, ref in enumerate(refs)]
+    for pull in asyncio.as_completed(pulls):
+        k, (slab_grad, slab_prec) = await pull
+        lo, hi = _redux_bounds(grad.extended_data.shape[0], k, num)
+        grad.extended_data[lo:hi] += slab_grad
+        if slab_prec is not None:
+            grad.prec.extended_data[lo:hi] += slab_prec
+
+    return []
 
 
 class no_grad:
@@ -344,7 +548,7 @@ class Variable:
         async def redux(rec_grads, *grads):
             rec_grads = (None,)*len(grads) if rec_grads is None else rec_grads
             sums = [
-                _maybe_sum(r, g) for r, g in zip(rec_grads, grads)
+                _maybe_iadd(r, g) for r, g in zip(rec_grads, grads)
             ]
             return await asyncio.gather(*sums)
 
@@ -647,9 +851,14 @@ class Variable:
         redux_proxy.init_future.set_result(True)
         redux_proxy.state_changed('listening')
 
+        grads = list(self._redux_grads.values())
+        if len(grads) > 2 and self.needs_grad and self.grad is not None \
+                and os.environ.get('STRIDE_REDUX_SCATTER', '1') != '0':
+            grads = await _redux_scatter_gather(grads, self.grad)
+
         inits = []
         tasks = []
-        for g in self._redux_grads.values():
+        for g in grads:
             redux_task = TaskProxy(redux_proxy, '__call_adjoint__', g)
             inits.append(redux_proxy._init_task(redux_task, g))
             tasks.append(redux_task)
